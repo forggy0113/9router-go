@@ -106,11 +106,11 @@ var modelCapabilities = map[string]Capabilities{
 	"claude-sonnet-5-thinking":         {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-sonnet-5-agentic":          {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-sonnet-5-thinking-agentic": {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
-	// Upstream MODEL_CAPABILITIES declares tools:false for this image model
+	// MODEL_CAPABILITIES declares tools:false for this image model
 	// (open-sse/providers/capabilities.js): an image endpoint takes no
-	// function declarations, and the plain-bool merge cannot publish an
-	// omitted false once the default flows through.
-	"gpt-image-1": {ImageOutput: true, Tools: false},
+	// function declarations. ToolsDeclared carries that verdict through the
+	// merge, which would otherwise OR in the default's Tools:true.
+	"gpt-image-1": {ImageOutput: true, ToolsDeclared: explicitBool(false)},
 	// Agnes AI (apihub.agnes-ai.com). Both ids take text AND image URLs, so
 	// without these rows every Agnes request resolved through
 	// DefaultCapabilities (vision:false) and the image blocks were stripped
@@ -405,6 +405,23 @@ var providerCapabilities = map[string]map[string]Capabilities{
 		"gpt-image-2":            {ImageOutput: true, Tools: true},
 		"gpt-image-1.5":          {ImageOutput: true, Tools: true},
 	},
+	// ChatGPT (plan) — the same OpenAI model family as the codex table above,
+	// reached through the public Responses API on the plan quota. The windows
+	// are the Codex-verified ones for the shared ids (OpenAI's own
+	// measurements for this family); the [1m] codex variants do not exist on
+	// the plan lane, so the plan table carries only base ids.
+	"chatgpt": {
+		"gpt-6.2-sol":   codexGpt56Caps(272000),
+		"gpt-6.2-astra": codexGpt56Caps(272000),
+		"gpt-6.1-sol":   codexGpt56Caps(272000),
+		"gpt-6.1-terra": codexGpt56Caps(500000),
+		"gpt-6-sol":     codexGpt56Caps(272000),
+		"gpt-6-astra":   codexGpt56Caps(272000),
+		"gpt-6-luna":    codexGpt56Caps(272000),
+		"gpt-5.6-sol":   codexGpt56Caps(372000),
+		"gpt-5.6-terra": codexGpt56Caps(272000),
+		"gpt-5.6-luna":  codexGpt56Caps(272000),
+	},
 	// Catalog mirrors the codebuddy.cn product-config payload, snapshot
 	// 2026-09-30 (upstream #4614). ContextWindow AND MaxOutput are both
 	// declared on purpose: GetCapabilitiesDetailForModel only consults the
@@ -696,6 +713,26 @@ func init() {
 		"gemini-4-argon":        geminiWebCaps,
 		"gemini-hydrogen":       geminiWebCaps,
 		"gemini-4-hydrogen":     geminiWebCaps,
+	}
+
+	providerCapabilities["google-ai-plan"] = map[string]Capabilities{
+		// Flash-Lite on the Google AI Ultra plan (upstream decolua/9router
+		// d661a58a capabilities.js). The unversioned alias tracks the newest
+		// Flash-Lite: without this exact row it matched the generic *gemini*
+		// pattern (vision + search, no reasoning, no output limit). Upstream
+		// declares no per-model entry for the plan's other models — they resolve
+		// through the shared Gemini tables exactly as upstream's PATTERN rows do.
+		"gemini-flash-lite-latest": {
+			Vision:             true,
+			AudioInput:         true,
+			VideoInput:         true,
+			Reasoning:          true,
+			Search:             true,
+			ThinkingFormat:     "gemini-level",
+			ThinkingCanDisable: new(false),
+			ContextWindow:      1048576,
+			MaxOutput:          65536,
+		},
 	}
 
 	providerCapabilities["opencode-go"] = map[string]Capabilities{

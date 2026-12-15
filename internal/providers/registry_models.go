@@ -68,6 +68,13 @@ var ProviderModels = map[string][]string{
 	// thinking-level parity fixture is captured from a tag where they exist.
 	"codebuddy-cn":   {"glm-5.2", "glm-5.1", "glm-5v-turbo", "minimax-m3", "kimi-k2.7", "kimi-k2.6", "hy3", "hy4-preview", "glm-5.3", "glm-5.3-flash", "kimi-k3-1", "kimi-k2.8-preview", "deepseek-v4-pro", "deepseek-v4.1-flash"},
 	"codebuddy-intl": {"glm-5.2", "glm-5.1", "glm-5.0", "glm-5.0-turbo", "glm-5v-turbo", "glm-4.7", "minimax-m3", "minimax-m2.7", "kimi-k2.7", "kimi-k2.6", "kimi-k2.5", "hy3-preview", "deepseek-v4-pro", "deepseek-v4.1-flash", "deepseek-v3-2-volc"},
+	// ChatGPT (plan) — the SIWC Responses-API roster (upstream decolua/9router
+	// 91c02d64, providers/registry/chatgpt.js). Same OpenAI model family as
+	// codex but a different endpoint and quota; the ids are seeded here, not
+	// imported from the codex list, so a codex-side removal never strands a
+	// plan connection. WorkBuddy publishes no static catalogue: its roster is
+	// discovered per account from /v3/config, so it carries no seed entry.
+	"chatgpt": {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-astra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"},
 	// gpt-5.5 / gpt-5.5-review / gpt-5.4 / gpt-5.4-mini / gpt-5.3-codex-spark, gpt-daybreak-blue-latest, and image variants removed:
 	// absent from backend-api/codex/models for ChatGPT accounts, so they answer HTTP 400 (#4202, #4848).
 	// The [1m] ids are the extended-context variants; they map to their base id upstream via `upstreamModelId`.
@@ -157,8 +164,15 @@ var ProviderModels = map[string][]string{
 	// Hydrogen tiers below are one backend id per effort on Antigravity; the
 	// native Gemini API (this provider) serves only the bare id, and a tier id
 	// answers 404 "not found for API version v1main" (verified live).
-	"gemini":     {"gemini-4-hydrogen", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-3.1-flash-lite-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemma-4-31b-it", "gemini-embedding-2-preview", "gemini-embedding-001", "text-embedding-005", "text-embedding-004", "gemini-3.1-flash-image-preview", "gemini-3-pro-image-preview", "gemini-2.5-flash-image", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash-native-audio-preview-09-17", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts", "embedding-001"},
-	"gemini-cli": {"gemini-4-hydrogen", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-3-pro-preview", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"},
+	"gemini": {"gemini-4-hydrogen", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-3.1-flash-lite-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemma-4-31b-it", "gemini-embedding-2-preview", "gemini-embedding-001", "text-embedding-005", "text-embedding-004", "gemini-3.1-flash-image-preview", "gemini-3-pro-image-preview", "gemini-2.5-flash-image", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash-native-audio-preview-09-17", "gemini-3.5-transcribe-live", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts", "embedding-001"},
+	// Google AI Ultra plan (upstream decolua/9router a8dada61 registry models[]).
+	// The plan answers the Gemini 4 hydrogen/neon/carbon line plus both
+	// Flash-Lite spellings: the versioned gemini-3.5-flash-lite and the
+	// unversioned gemini-flash-lite-latest alias that tracks the newest
+	// Flash-Lite (d661a58a).
+	"gaip":           {"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"},
+	"google-ai-plan": {"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"},
+	"gemini-cli":     {"gemini-4-hydrogen", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-3-pro-preview", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"},
 	// gemini-web lists both naming forms the site's own registry produces, so a
 	// request written either way resolves. The registry names a model after its
 	// category ("Pro", "Flash", "Argon") and its display label carries the
@@ -181,6 +195,8 @@ var ProviderModels = map[string][]string{
 	"glm":                 {"glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5-turbo", "glm-5", "glm-4.7", "glm-4.6v"},
 	"glm-cn":              {"glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5-turbo", "glm-5", "glm-4.7", "glm-4.6v", "glm-4.6", "glm-4.5-air"},
 	"grok-cli":            {"grok-build", "grok-4.7", "grok-4.5", "grok-4.5-high", "grok-4.5-medium", "grok-4.5-low"},
+	"totu-ai":             {"openai/gpt-5", "anthropic/claude-opus-4.8", "google/gemini-3.6-flash"},
+	"nodecode":            {"nodecode-cyber-v1"},
 	"uc-web":              {"seedream-v4.5", "seedream-v5", "seedream-v5-flash", "nano-banana-pro-ultra", "nano-banana-pro", "nano-banana", "nano-banana-2", "gpt-image", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "wan-2.6-image", "wan-2.7-text-to-image", "wan-2.7-text-to-image-pro", "prefect-pony-xl", "1.0", "1.1", "2.0", "flux-2-max", "SDXL", "realism", "realism-2", "z-image-turbo", "default", "turbo", "wan-2.2-uncensored-v2", "wan-2.2-uncensored", "wan-2.6", "wan-2.6-ultra", "wan-2.7", "wan-2.7-pro", "wan-2.7-uncensored", "wan-2.7-uncensored-v2", "wan-3.0", "wan-3.0-uncensored", "wan-3.0-uncensored-pro", "sora-2", "sora-2-pro", "grok-imagine-video", "bytedance-seedance-2.0", "seedance-2.0-fast", "seedance-2.0-uncensored", "seedance-2.0-fast-uncensored", "seedance-2.0-mini-uncensored", "seedance-2.0-mini-turbo", "seedance-v1.5-pro-uncensored", "seedance-2.5-uncensored", "seedance-2.5", "vidu-q3-uncensored", "av-gen-v2", "cosmos-predict", "minimax-h3", "happyhorse-1.0", "wan/v2.2-a14b"},
 	"veoaifree-web":       {"veo", "seedance", "nano-banana"},
 	"grok-web":            {"grok-3", "grok-3-mini", "grok-3-thinking", "grok-4", "grok-4-mini", "grok-4-thinking", "grok-4-heavy", "grok-4.1-mini", "grok-4.1-fast", "grok-4.1-expert", "grok-4.1-thinking", "grok-4.2", "grok-4.20", "grok-4.20-beta", "grok-image", "grok-video"},
@@ -283,7 +299,7 @@ var ProviderModels = map[string][]string{
 	"voyage-ai":            {"voyage-3-large", "voyage-3.5", "voyage-3.5-lite", "voyage-code-3", "voyage-finance-2", "voyage-law-2", "voyage-multilingual-2"},
 	"vx":                   {"gemini-3.1-pro-preview", "gemini-3.1-flash-lite-preview", "gemini-3-flash-preview", "gemini-2.5-flash", "veo-3.1-generate-preview", "veo-3.1-fast-generate-preview", "veo-3.0-generate-001", "veo-2.0-generate-001"},
 	"vxp":                  {"deepseek-ai/deepseek-v3.2-maas", "qwen/qwen3-next-80b-a3b-thinking-maas", "qwen/qwen3-next-80b-a3b-instruct-maas", "zai-org/glm-5-maas"},
-	"xai":                  {"grok-4.7", "grok-4.6", "grok-4.5", "grok-4", "grok-4-fast-reasoning", "grok-code-fast-1", "grok-3", "grok-2-image-1212", "grok-imagine-video"},
+	"xai":                  {"grok-4.7", "grok-4.6", "grok-4.5", "grok-4", "grok-4-fast-reasoning", "grok-code-fast-1", "grok-3", "grok-2-image-1212", "grok-imagine-video", "grok-tts", "grok-voice-transcribe-2.0"},
 	"xiaomi-mimo":          {"mimo-x-pro-preview", "mimo-x-flash-preview", "mimo-v2.5-pro", "mimo-v2.5", "mimo-v2-omni", "mimo-v2-flash", "mimo-v2.5-tts"},
 	"xiaomi-tokenplan":     {"mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.5-asr", "mimo-v2.5-tts", "mimo-v2.5-tts-voiceclone", "mimo-v2.5-tts-voicedesign"},
 	"xmtp":                 {"mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.5-asr", "mimo-v2.5-tts", "mimo-v2.5-tts-voiceclone", "mimo-v2.5-tts-voicedesign"},
@@ -293,6 +309,11 @@ var ProviderModels = map[string][]string{
 	"opendesign":           {"claude-haiku-5.5", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4-pro", "deepseek-v4.1-flash", "deepseek-v4.1-flash-eco", "glm-5.3-flash", "glm-5.3-flashx", "gpt-6-luna", "kimi-k2.7-code", "mimo-v2.6-flash", "mimo-v2.6-pro"},
 	"od":                   {"claude-haiku-5.5", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4-pro", "deepseek-v4.1-flash", "deepseek-v4.1-flash-eco", "glm-5.3-flash", "glm-5.3-flashx", "gpt-6-luna", "kimi-k2.7-code", "mimo-v2.6-flash", "mimo-v2.6-pro"},
 	"deeprelay":            {"deeprelay/deepseek-v4-pro", "deeprelay/deepseek-v4.1-flash", "deeprelay/glm-5.3", "deeprelay/kimi-k3", "deeprelay/qwen3.6-plus", "deeprelay/qwen3-embedding-8b", "deeprelay/seedream-4.0", "deeprelay/wan2.7-t2v"},
+	// OrcaRouter publishes the whole upstream catalog under provider-prefixed
+	// ids and its /v1/models feed requires the key, so the seed rows stay a
+	// hint: the live catalogue is authoritative and passthroughModels accepts
+	// any prefixed id the account holds.
+	"orcarouter": {"openai/gpt-5", "openai/gpt-4o-mini", "anthropic/claude-fable-5", "anthropic/claude-opus-4.8", "google/gemini-3.6-flash", "deepseek/deepseek-chat"},
 }
 
 // ProviderModelKinds maps provider alias/ID → model id → service kind for the
@@ -528,21 +549,22 @@ var ProviderModelKinds = map[string]map[string]string{
 		"embedding-001":    "embedding",
 		"gemini-2.0-flash": "stt",
 		"gemini-2.5-flash-native-audio-preview-09-17": "stt",
-		"gemini-2.5-flash":               "stt",
-		"gemini-2.5-flash-image":         "image",
-		"gemini-2.5-flash-lite":          "stt",
-		"gemini-2.5-flash-preview-tts":   "tts",
-		"gemini-2.5-pro":                 "stt",
-		"gemini-2.5-pro-preview-tts":     "tts",
-		"gemini-3-pro-image-preview":     "image",
-		"gemini-3.1-flash-image-preview": "image",
-		"gemini-3.1-flash-tts-preview":   "tts",
-		"gemini-3.8-flash-tts":           "tts",
-		"gemini-3.8-flash-lite-tts":      "tts",
-		"gemini-embedding-001":           "embedding",
-		"gemini-embedding-2-preview":     "embedding",
-		"text-embedding-004":             "embedding",
-		"text-embedding-005":             "embedding",
+		"gemini-3.5-transcribe-live":                  "stt",
+		"gemini-2.5-flash":                            "stt",
+		"gemini-2.5-flash-image":                      "image",
+		"gemini-2.5-flash-lite":                       "stt",
+		"gemini-2.5-flash-preview-tts":                "tts",
+		"gemini-2.5-pro":                              "stt",
+		"gemini-2.5-pro-preview-tts":                  "tts",
+		"gemini-3-pro-image-preview":                  "image",
+		"gemini-3.1-flash-image-preview":              "image",
+		"gemini-3.1-flash-tts-preview":                "tts",
+		"gemini-3.8-flash-tts":                        "tts",
+		"gemini-3.8-flash-lite-tts":                   "tts",
+		"gemini-embedding-001":                        "embedding",
+		"gemini-embedding-2-preview":                  "embedding",
+		"text-embedding-004":                          "embedding",
+		"text-embedding-005":                          "embedding",
 	},
 	"gh": {
 		"text-embedding-3-small": "embedding",
@@ -944,11 +966,28 @@ var ProviderModelKinds = map[string]map[string]string{
 		"veo-3.1-generate-preview":      "video",
 	},
 	"xai": {
-		"grok-2-image-1212":  "image",
-		"grok-imagine-video": "video",
+		"grok-2-image-1212":         "image",
+		"grok-imagine-video":        "video",
+		"grok-tts":                  "tts",
+		"grok-voice-transcribe-2.0": "stt",
 	},
 	"xiaomi-mimo": {
 		"mimo-v2.5-tts": "tts",
+	},
+	// The Token Plan catalog declares its speech ids with a service kind
+	// (upstream decolua/9router@5e54377b): the ASR id carries no name signal,
+	// so without these rows /v1/models publishes it as an LLM.
+	"xiaomi-tokenplan": {
+		"mimo-v2.5-asr":             "stt",
+		"mimo-v2.5-tts":             "tts",
+		"mimo-v2.5-tts-voiceclone":  "tts",
+		"mimo-v2.5-tts-voicedesign": "tts",
+	},
+	"xmtp": {
+		"mimo-v2.5-asr":             "stt",
+		"mimo-v2.5-tts":             "tts",
+		"mimo-v2.5-tts-voiceclone":  "tts",
+		"mimo-v2.5-tts-voicedesign": "tts",
 	},
 	"hcnsec": {
 		"Qwen3-Embedding-8B": "embedding",
