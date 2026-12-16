@@ -6,19 +6,15 @@ name: PG smoke
 # staying green does not satisfy this.
 
 on:
-  pull_request:
-    paths:
-      - "internal/db/**"
-      - "internal/dbmigrate/**"
-      - ".github/workflows/pg-smoke.yml"
   push:
-    branches: [main]
-    paths:
-      - "internal/db/**"
-      - "internal/dbmigrate/**"
+    branches: [ci/quota-autoping-ebe25bd5]
+
+permissions:
+  contents: read
 
 jobs:
   pg-smoke:
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
 
     services:
@@ -38,6 +34,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go (pinned by go.mod toolchain)
         uses: ./.github/actions/setup-go-pinned

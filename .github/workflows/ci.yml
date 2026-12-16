@@ -2,24 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  # Nightly full race sweep. The `race` job below races only the packages a PR
-  # changes, so a race introduced in package A but only exercised by package
-  # B's tests would pass the PR. This schedule is the backstop: the whole
-  # tree under -race once a day, off the PR critical path. A red scheduled
-  # run is the signal to look — it opens no PR by itself.
-  schedule:
-    - cron: "17 3 * * *"
+    branches: [ci/quota-autoping-ebe25bd5]
 
 permissions:
   contents: read
 
-# One run per ref. A force-push, or a second push to the same PR while the
-# first is still running, supersedes it: without this the old run keeps burning
-# runner minutes to a conclusion nobody will read, and its check run can land
-# after the newer one and overwrite the result a reviewer is looking at.
+# Compare the entire candidate, not just the fork-only workflow commit.
+env:
+  CI_BASE: ebe25bd5d248ffce5952f90110f269c128d8ef06
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -32,10 +23,12 @@ jobs:
   # Bun. A one-file stub of web/dist is enough for the linters.
   lint:
     name: Lint
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # fetch-depth 0 so the baseline rev below is resolvable: a PR needs
           # origin/<base> for the merge-base, and a push needs HEAD~1, which a
           # depth-1 checkout does not have.
@@ -76,41 +69,12 @@ jobs:
           mkdir -p web/dist
           printf '<!doctype html><title>stub</title>' > web/dist/index.html
 
-      # The rev is resolved here rather than in the action's args because args
-      # is passed to the action literally — an env var or `${{ env.* }}` inside
-      # it is not expanded. GITHUB_BASE_REF is read from the environment and not
-      # interpolated into the script, so a branch name cannot inject anything.
-      #
-      # A push is judged against its parent commit (HEAD~1). origin/<base> would
-      # be right for a PR and wrong here: on main it is the same commit.
       - name: Resolve the lint baseline
         id: base
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            # The fetch is what makes the base resolvable: a plain checkout
-            # only writes the checked-out ref into the remote-tracking
-            # namespace, and a PR from a fork keeps its base on the upstream
-            # remote. FETCH_HEAD is used rather than origin/<base> for that
-            # reason.
-            git fetch --no-tags origin "${GITHUB_BASE_REF}"
-            REV="FETCH_HEAD"
-          else
-            REV="HEAD~1"
-          fi
-          # Resolved to a bare commit hash before it leaves this step. A
-          # symbolic name would be a dependency on how golangci-lint resolves
-          # it, and on a name that only exists because the fetch above put it
-          # there; if it did not resolve, the linter would compare against
-          # nothing and pass everything, which is the one failure mode this
-          # gate must not have. rev-parse here fails the job loudly instead.
-          SHA="$(git rev-parse --verify "${REV}^{commit}")" || {
-            echo "::error::lint baseline '${REV}' does not resolve."
-            exit 1
-          }
-          echo "rev=${SHA}" >> "$GITHUB_OUTPUT"
-          echo "lint baseline: ${REV} -> ${SHA}"
-
+          git merge-base --is-ancestor "$CI_BASE" HEAD
+          echo "rev=$CI_BASE" >> "$GITHUB_OUTPUT"
       # --new-from-rev is a ratchet, the same shape as the svelte-check one in
       # §6.E. The tree carries 141 pre-existing findings and 147 files gofmt
       # would rewrite, so a whole-tree gate would fail on its first PR and be
@@ -171,35 +135,24 @@ jobs:
   # what re-creates the [Unreleased] conflicts the fragment split removed.
   changeset:
     name: Changelog fragment
-    if: github.event_name == 'pull_request'
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # The three-dot diff below needs a merge base, which a depth-1 clone
           # does not have.
           fetch-depth: 0
 
-      - name: Verify the PR carries a changelog fragment
+      - name: Verify the candidate carries a changelog fragment
         env:
-          # Passed as an environment variable, never interpolated into the
-          # script: a PR title is attacker-controlled text, and `${{ ... }}`
-          # inside a run: block would let it close the string and run a command.
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          BASE_REF: ${{ github.base_ref }}
+          # Never exempt the fork candidate from the normal fragment requirement.
+          PR_TITLE: 'test: quota auto-ping candidate'
         run: |
           set -euo pipefail
-          # Resolved to a bare commit hash rather than a symbolic name. The
-          # fetch is what makes the base resolvable — origin/<base> only exists
-          # when the checked-out ref happened to be the base branch — and an
-          # unresolvable base would leave the diff below empty, which reports
-          # "docs-only" and passes everything.
-          git fetch --no-tags origin "${BASE_REF}"
-          BASE="$(git rev-parse --verify 'FETCH_HEAD^{commit}')" || {
-            echo "::error::cannot resolve the merge base for the diff."
-            exit 1
-          }
-
+          BASE="$CI_BASE"
+          git merge-base --is-ancestor "$BASE" HEAD
           CHANGED="$(git diff --name-only "${BASE}...HEAD")"
           echo "changed files:"
           printf '%s\n' "${CHANGED}"
@@ -253,9 +206,12 @@ jobs:
           echo "changelog fragment present."
 
   test:
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -393,6 +349,7 @@ jobs:
   # consistently lags.
   e2e:
     name: Dashboard E2E (${{ matrix.shard }}/4)
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -400,6 +357,8 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -444,9 +403,12 @@ jobs:
   # running the whole suite twice.
   windows-service:
     name: Service tests (Windows)
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # Stub, not a build: this job tests internal/service, which does not
       # import web at all (verified: `go list -test -deps` is clean). The
@@ -521,10 +483,12 @@ jobs:
   #   schedule      ./... (nightly)
   race:
     name: Race detector
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # Full history on PRs: the resolution step below merges against
           # the base branch. A conditional depth expression evaluated to
           # the string "1" on PRs (verified on run 48969212724: checkout
@@ -663,10 +627,12 @@ jobs:
   # before the 30s model-catalog sync.
   integration:
     name: Integration tests
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # Full history: the race-flag step below merges against the base
           # branch. A conditional expression evaluated to "1" on PRs
           # (run 48969212724), so this is a literal 0.
@@ -760,9 +726,12 @@ jobs:
   # job builds the image on every PR and pushes nothing.
   docker:
     name: Build Docker image (verify only)
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@v3
 
@@ -776,6 +745,7 @@ jobs:
           context: .
           platforms: linux/amd64
           load: true
+          push: false
           tags: 9router-go:ci
           build-args: |
             GO_VERSION=${{ steps.goversion.outputs.go-version }}
@@ -809,9 +779,12 @@ jobs:
   # to be, so a broken target fails on the PR that breaks it.
   cross:
     name: Cross-compile
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # web/dist is embedded into every one of the release binaries, and
       # `make cross` depends on the Makefile's web-build target. Seeding a
@@ -958,9 +931,12 @@ jobs:
   # CI's job for exactly that reason.
   portability:
     name: Portability sweep
+    if: github.repository == 'forggy0113/9router-go'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # `make cross-check` depends on the Makefile's web-build target, which
       # rebuilds the SPA when the fingerprint is absent (always, on a fresh
