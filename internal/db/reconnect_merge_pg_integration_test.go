@@ -37,6 +37,9 @@ func TestPGReconnectMergeGuardedUpdate(t *testing.T) {
 	}
 	repo := NewRepo(db)
 	repo.SetVault(v)
+	t.Run("email-less OAuth CAS", func(t *testing.T) { testOAuthDataCAS(t, repo) })
+	t.Run("dead-grant CAS", func(t *testing.T) { testRecordConnectionOAuthFailureIfUnchanged(t, repo) })
+	t.Run("reconnect quarantine", func(t *testing.T) { testReconnectQuarantine(t, repo) })
 
 	const connID = "pg-conn-reconnect-merge"
 	// Start from a known row: the id may survive from an earlier run.

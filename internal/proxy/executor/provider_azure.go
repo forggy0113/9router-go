@@ -90,7 +90,7 @@ func ForwardAzure(w http.ResponseWriter, req *Request) error {
 		r.Header.Set("Accept-Encoding", "identity")
 	}
 
-	resp, err := req.Client.Do(r)
+	resp, err := proxy.DoHTTP(req.Client, r)
 	if err != nil {
 		return fmt.Errorf("upstream request failed: %w", err)
 	}

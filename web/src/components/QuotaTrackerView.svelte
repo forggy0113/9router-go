@@ -26,7 +26,7 @@
   import QuotaTrackerControls from './quota/QuotaTrackerControls.svelte'
   import AutoClawCreditsCard from './analytics/AutoClawCreditsCard.svelte'
   import AutoPingScheduleModal, {
-    type AutoPingSaveResult,
+    type AutoPingRule,
     type AutoPingSchedule,
   } from './quota/AutoPingScheduleModal.svelte'
   import QuotaResetModals from './QuotaResetModals.svelte'
@@ -42,6 +42,7 @@
     REFRESH_INTERVAL_MS,
     buildLoadingState,
     calculatePercentage,
+    defaultReactiveWindow,
     filterQuotaStateByConnections,
     filterQuotasByVisibility,
     getCodexResetCreditCount,
@@ -81,15 +82,12 @@
   /**
    * The shape one provider's auto-ping settings key holds on the server.
    *
-   * Two independent halves, exactly as upstream stores them
-   * (src/shared/services/quotaAutoPing.js:289-290): `connections` says which
-   * accounts opt into the reactive ping, `schedules` says when each account is
-   * pinged on its own wall-clock slots. The dashboard only edits the first
-   * half today, so the second is carried along verbatim on every write.
+   * Rules replace both legacy halves for the account being edited.
    */
   interface AutoPingSettings {
     connections?: Record<string, boolean>
-    schedules?: Record<string, unknown>
+    schedules?: Record<string, AutoPingSchedule>
+    rules?: Record<string, AutoPingRule[]>
   }
 
   interface Props {
@@ -153,26 +151,9 @@
   let providerOrder = $state<string[]>(readProviderOrder())
   let dragProvider = $state<string | null>(null)
   let dragTargetProvider = $state<{ id: string; before: boolean } | null>(null)
-  type AutoPingProvider = 'claude' | 'codex' | 'commandcode-goat'
-  type AutoPingScheduleEntry = AutoPingSchedule | { enabled: false } | unknown
-  let autoPingMaps = $state<Record<AutoPingProvider, Record<string, boolean>>>({
-    claude: {},
-    codex: {},
-    'commandcode-goat': {},
-  })
-  // The schedule half of the same settings key. It is kept apart from
-  // autoPingMaps because the two are independent: the switch says "ping this
-  // account when its window resets", the schedule says "ping it at 09:30 /
-  // 14:30 / 19:30". Writing one must not delete the other.
-  let autoPingSchedules = $state<Record<AutoPingProvider, Record<string, AutoPingScheduleEntry>>>({
-    claude: {},
-    codex: {},
-    'commandcode-goat': {},
-  })
-
-  // The connection whose auto-ping settings are being edited. Null closes the
-  // modal; the modal seeds its own fields from the same two maps the row reads,
-  // so opening it twice in a row cannot show a stale schedule.
+  let settingsStatus = $state<'loading' | 'ready' | 'failed'>('loading')
+  let autoPingSettings = $state<Record<string, AutoPingSettings>>({})
+  let autoPingEditor = $state<Awaited<ReturnType<typeof api.getAutoPingEditor>>>()
   let autoPingEditing = $state<ProviderConnection | null>(null)
 
   // The operator's own zone for the schedule preview. The browser is the only
@@ -233,6 +214,7 @@
         quotaErrors = { ...quotaErrors, [target.id]: '' }
         quotaLoading = { ...quotaLoading, [target.id]: false }
         setQuotaCache(target.id, quotaEntry)
+        if (autoPingEditing?.id === target.id) void openAutoPingEditor(autoPingEditing)
       },
       onError: (target, error) => {
         quotaLoading = { ...quotaLoading, [target.id]: false }
@@ -245,20 +227,44 @@
     })
   }
 
-  const AUTO_PING_SETTINGS_KEYS: Record<string, string> = {
-    claude: 'claudeAutoPing',
-    codex: 'codexAutoPing',
-    'commandcode-goat': 'commandcode-goatAutoPing',
+  const autoPingKey = (provider: string) => `${provider}AutoPing`
+
+  let autoPingError = $state('')
+  let autoPingSaving = $state(false)
+  let editorRequest = 0
+  async function loadQuotaSettings() {
+    settingsStatus = 'loading'
+    try {
+      const raw = await api.getSettings() as unknown as Record<string, unknown>
+      quotaVisibility = (raw.quotaVisibility as QuotaVisibility) || {}
+      const configs = Object.entries(raw)
+        .filter(([key]) => key.endsWith('AutoPing'))
+        .map(([key, value]) => [key.slice(0, -'AutoPing'.length), value as AutoPingSettings] as const)
+      // Older settings store switches directly under the provider key.
+      autoPingSettings = Object.fromEntries(configs.map(([p, c]) => [p, {
+        ...c, connections: c?.connections ?? Object.fromEntries(
+          Object.entries(c ?? {}).filter(([, value]) => typeof value === 'boolean')),
+      }]))
+      settingsStatus = 'ready'
+    } catch {
+      settingsStatus = 'failed'
+    }
   }
 
-  const AUTO_PING_TOOLTIPS: Record<string, string> = {
-    claude: 'When your 5h quota runs out, auto-sends a request the moment it resets so a new window starts right away.',
-    codex: 'Auto-starts the next 5h Codex window after reset by sending a tiny request. Consumes a small amount of quota.',
-    'commandcode-goat':
-      'Auto-starts the next 5h Command Code window after reset by sending a tiny request. Consumes a small amount of quota.',
+  async function openAutoPingEditor(conn: ProviderConnection) {
+    // The modal snapshots its initial rules. Missing settings must not look like Off.
+    if (settingsStatus !== 'ready') return
+    const request = ++editorRequest
+    autoPingError = ''
+    if (autoPingEditing?.id !== conn.id) autoPingEditor = undefined
+    autoPingEditing = conn
+    try {
+      const editor = await api.getAutoPingEditor(conn.id)
+      if (request === editorRequest) autoPingEditor = editor
+    } catch (err) {
+      if (request === editorRequest) autoPingError = 'Could not load ping models. Reopen the editor to retry.'
+    }
   }
-
-
   // planBadgeOf reads the plan block off one connection's usage response. The
   // tier and, where the provider reports one, its end date are not quota
   // windows, so they are drawn as a badge in the card header rather than as a
@@ -291,63 +297,24 @@
   }
 
 
-  async function toggleAutoPing(connId: string, provider: string, enabled: boolean) {
-    const key = AUTO_PING_SETTINGS_KEYS[provider]
-    if (!key) return
-
-    const currentConnections = autoPingMaps[provider as AutoPingProvider] || {}
-    const nextConnections = { ...currentConnections, [connId]: enabled }
-    const nextSchedules = autoPingSchedules[provider as AutoPingProvider] || {}
-
-    autoPingMaps = {
-      ...autoPingMaps,
-      [provider]: nextConnections,
-    }
-
-    // Nested shape, Node parity (upstream quotaAutoPing.js:289-290): the
-    // connections switch and the schedule map are two independent halves of
-    // one settings key. The schedule half is carried along verbatim so
-    // flipping a switch never deletes the schedule configured for that
-    // account — and the server merges the two halves the same way.
-    const payload = {
-      [key]: {
-        connections: nextConnections,
-        schedules: nextSchedules,
-      },
-    }
-
-    try {
-      await api.updateSettings(payload)
-    } catch (err) {
-      console.error('Failed to update autoPing:', err)
-    }
-  }
-
-  // Saving the schedule modal writes BOTH halves in one payload: the mode radio
-  // decides the reactive switch and the schedule entry together, so a save that
-  // only sent `schedules` would leave the switch on and let the reactive ping
-  // keep firing alongside the schedule the operator just chose.
-  async function saveAutoPingSchedule(result: AutoPingSaveResult) {
+  async function saveAutoPingSchedule(rows: AutoPingRule[]) {
     const conn = autoPingEditing
-    autoPingEditing = null
-    if (!conn) return
-
-    const provider = conn.provider as AutoPingProvider
-    const key = AUTO_PING_SETTINGS_KEYS[provider]
-    if (!key) return
-
-    const nextConnections = { ...(autoPingMaps[provider] || {}), [conn.id]: result.reactive }
-    const nextSchedules = { ...(autoPingSchedules[provider] || {}), [conn.id]: result.schedule }
-
-    autoPingMaps = { ...autoPingMaps, [provider]: nextConnections }
-    autoPingSchedules = { ...autoPingSchedules, [provider]: nextSchedules }
-
+    if (!conn || autoPingSaving) return
+    const { provider, id } = conn
+    autoPingSaving = true
+    autoPingError = ''
     try {
-      await api.updateSettings({
-        [key]: { connections: nextConnections, schedules: nextSchedules },
-      })
+      // Patch one account only: a stale tab must not overwrite sibling switches.
+      await api.updateSettings({ [autoPingKey(provider)]: { rules: { [id]: rows } } })
+      const settings = autoPingSettings[provider] ??= {}
+      if (settings.connections) delete settings.connections[id]
+      if (settings.schedules) delete settings.schedules[id]
+      settings.rules = { ...settings.rules, [id]: rows }
+      autoPingEditing = null
     } catch (err) {
-      console.error('Failed to update autoPing schedule:', err)
+      autoPingError = err instanceof Error ? err.message : 'Could not save auto-ping settings.'
+    } finally {
+      autoPingSaving = false
     }
   }
 
@@ -919,30 +886,7 @@
     autoRefresh = stored === null ? true : stored === 'true'
     hasHydratedAutoRefresh = true
 
-    // Load quota visibility settings
-    api
-      .getSettings()
-      .then((s) => {
-        const raw = s as unknown as Record<string, unknown>
-        quotaVisibility = (raw?.quotaVisibility as QuotaVisibility) || {}
-        // Nested shape from the server (Node parity): the settings key holds
-        // two independent halves — the connections switch and the schedule map.
-        const claudeConfig = raw?.claudeAutoPing as AutoPingSettings | undefined
-        const codexConfig = raw?.codexAutoPing as AutoPingSettings | undefined
-        const commandCodeConfig = raw?.['commandcode-goatAutoPing'] as AutoPingSettings | undefined
-
-        autoPingMaps = {
-          claude: claudeConfig?.connections || {},
-          codex: codexConfig?.connections || {},
-          'commandcode-goat': commandCodeConfig?.connections || {},
-        }
-        autoPingSchedules = {
-          claude: claudeConfig?.schedules || {},
-          codex: codexConfig?.schedules || {},
-          'commandcode-goat': commandCodeConfig?.schedules || {},
-        }
-      })
-      .catch(() => {})
+    void loadQuotaSettings()
 
     mounted = true
     void loadMiniMaxCheckins()
@@ -1022,6 +966,13 @@
     onEnableAvailable={handleEnableAvailable}
     onRefreshAll={() => refreshAll(true)}
   />
+
+  {#if settingsStatus === 'failed'}
+    <p role="alert" class="text-sm text-text-main">
+      Could not load auto-ping settings.
+      <button type="button" class="text-primary underline" onclick={loadQuotaSettings}>Retry</button>
+    </p>
+  {/if}
 
   <!-- Empty states -->
   {#if !connectionsLoading && !hasEligibleConnections}
@@ -1137,6 +1088,8 @@
             <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
               {#each group.connections as conn (conn.id)}
         {@const isActive = isActiveConn(conn)}
+        {@const pingConfig = autoPingSettings[conn.provider]}
+        {@const isAutoPingActive = !!pingConfig?.rules?.[conn.id]?.length || pingConfig?.connections?.[conn.id] || pingConfig?.schedules?.[conn.id]?.enabled}
         {@const quota = quotaData[conn.id]}
         {@const isLoading = quotaLoading[conn.id]}
         {@const error = quotaErrors[conn.id]}
@@ -1377,30 +1330,14 @@
                   </button>
                 {/if}
 
-                {#if supportsAutoPing(conn)}
-                  {@const autoPingProvider = conn.provider as AutoPingProvider}
-                  {@const isAutoPingActive = autoPingMaps[autoPingProvider]?.[conn.id] === true}
-                  {@const hasSchedule =
-                    (
-                      autoPingSchedules[autoPingProvider]?.[conn.id] as
-                        | { enabled?: boolean }
-                        | undefined
-                    )?.enabled === true}
+                {#if supportsAutoPing(conn) || isAutoPingActive}
                   <button
                     type="button"
-                    onclick={() => toggleAutoPing(conn.id, conn.provider, !isAutoPingActive)}
-                    title={AUTO_PING_TOOLTIPS[conn.provider]}
-                    aria-label="Toggle auto-ping"
-                    class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-surface-3 cursor-pointer {isAutoPingActive ? 'text-primary' : 'text-text-muted'}"
-                  >
-                    <span class="material-symbols-outlined text-[18px]">bolt</span>
-                  </button>
-                  <button
-                    type="button"
-                    onclick={() => (autoPingEditing = conn)}
-                    title="Auto-ping schedule"
+                    onclick={() => openAutoPingEditor(conn)}
+                    disabled={settingsStatus !== 'ready'}
+                    title="Configure auto-ping on reset or on a schedule"
                     aria-label="Configure auto-ping schedule"
-                    class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-surface-3 cursor-pointer {hasSchedule
+                    class="tap-target flex h-11 sm:h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-surface-3 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {isAutoPingActive
                       ? 'text-primary'
                       : 'text-text-muted'}"
                   >
@@ -1623,16 +1560,24 @@
 {/if}
 
 {#if autoPingEditing}
+  {@const config = autoPingSettings[autoPingEditing.provider]}
   <AutoPingScheduleModal
     open
+    providerId={autoPingEditing.provider}
+    providerName={providerLabel(autoPingEditing.provider)}
     connectionName={autoPingEditing.name ?? undefined}
-    reactive={autoPingMaps[autoPingEditing.provider as AutoPingProvider]?.[autoPingEditing.id] ===
-      true}
-    schedule={(autoPingSchedules[autoPingEditing.provider as AutoPingProvider]?.[
-      autoPingEditing.id
-    ] as AutoPingSchedule | null) ?? null}
+    reactive={config?.connections?.[autoPingEditing.id]}
+    schedule={config?.schedules?.[autoPingEditing.id]}
+    rules={config?.rules?.[autoPingEditing.id]}
     timezone={localTimezone}
-    onClose={() => (autoPingEditing = null)}
+    defaultModel={autoPingEditor?.defaultModel}
+    defaultWindow={autoPingEditor?.defaultWindow || defaultReactiveWindow(autoPingEditing.provider)}
+    windowOptions={autoPingEditor?.windows ?? []}
+    available={supportsAutoPing(autoPingEditing)}
+    error={autoPingError}
+    saving={autoPingSaving}
+    modelOptions={autoPingEditor?.models ?? []}
+    onClose={() => { if (!autoPingSaving) autoPingEditing = null }}
     onSave={saveAutoPingSchedule}
   />
 {/if}

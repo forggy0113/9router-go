@@ -40,6 +40,8 @@ type ToolCall struct {
 
 // TurnOptions configures one ACP session.
 type TurnOptions struct {
+	// BeforePrompt may veto each session/prompt, including a status-only nudge.
+	BeforePrompt func(context.Context) error
 	// Binary is the agy executable path (empty => discover from PATH / AGY_PATH).
 	Binary string
 	// AccountRoot is the isolated HOME for this account (unique per connection).
@@ -110,7 +112,7 @@ func runPooledTurn(ctx context.Context, opts TurnOptions, bin, canonical string,
 	}
 	// model was set under the pool lock at acquire time.
 
-	if err := streamPrompt(ctx, l.entry.client, sid, prompt, bridge, onEvent); err != nil {
+	if err := opts.streamPrompt(ctx, l.entry.client, sid, prompt, bridge, onEvent); err != nil {
 		// Client disconnect cancels the session but leaves the worker healthy;
 		// only agent-side faults poison it.
 		l.dirty = ctx.Err() == nil
@@ -188,7 +190,7 @@ func runColdTurn(ctx context.Context, opts TurnOptions, bin, canonical string, p
 	if err := selectModel(ctx, client, session.SessionID, canonical); err != nil {
 		return err
 	}
-	return streamPrompt(ctx, client, session.SessionID, prompt, bridge, onEvent)
+	return opts.streamPrompt(ctx, client, session.SessionID, prompt, bridge, onEvent)
 }
 
 // selectModel switches the session to the requested model. agy answers
@@ -232,13 +234,13 @@ const nudgePrompt = "Continue and finish the previous request now. Provide the a
 // a deferred-status line, it re-prompts on the same session with a nudge (up
 // to 2 times) instead of returning an empty success; if all attempts are
 // status-only it returns ErrStall so the router can fail over.
-func streamPrompt(ctx context.Context, client *Client, sid string, prompt []PromptBlock, bridge *MCPBridge, onEvent func(TurnEvent)) error {
+func (opts *TurnOptions) streamPrompt(ctx context.Context, client *Client, sid string, prompt []PromptBlock, bridge *MCPBridge, onEvent func(TurnEvent)) error {
 	for attempt := range 3 {
 		current := prompt
 		if attempt > 0 {
 			current = []PromptBlock{{Type: "text", Text: nudgePrompt}}
 		}
-		err := streamPromptOnce(ctx, client, sid, current, bridge, onEvent)
+		err := opts.streamPromptOnce(ctx, client, sid, current, bridge, onEvent)
 		if !errors.Is(err, errStatusOnly) {
 			return err
 		}
@@ -251,13 +253,18 @@ func streamPrompt(ctx context.Context, client *Client, sid string, prompt []Prom
 // the background" status line, it follows up on the same session with a nudge
 // (up to 2 times) asking for the answer now. That keeps the turn alive
 // instead of ending with a silent status message.
-func streamPromptOnce(ctx context.Context, client *Client, sid string, prompt []PromptBlock, bridge *MCPBridge, onEvent func(TurnEvent)) error {
+func (opts *TurnOptions) streamPromptOnce(ctx context.Context, client *Client, sid string, prompt []PromptBlock, bridge *MCPBridge, onEvent func(TurnEvent)) error {
 	promptParams := map[string]any{
 		"sessionId": sid,
 		"prompt":    prompt,
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if opts.BeforePrompt != nil {
+		if err := opts.BeforePrompt(ctx); err != nil {
+			return err
+		}
 	}
 	turnCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()

@@ -2,8 +2,11 @@ package schedule
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
+
+	"9router/proxy/internal/handlers/chat"
 )
 
 // Tick interval matches upstream QUOTA_AUTOPING_CONFIG.tickIntervalMs.
@@ -36,7 +39,39 @@ type Scheduler struct {
 	fired    map[string]time.Time
 	reactive map[string]ReactiveState
 	running  bool
+	load     func() ([]string, error)
+	// fresh re-reads one provider's stored config just before a dispatch, so
+	// a change saved during a slow usage read is honoured. nil skips it.
+	fresh    func(provider string) (Config, error)
+	cooldown map[string]time.Time
 }
+
+// guardedPing dispatches only while the stored target still matches the one
+// this tick decided on: the account is still opted in (reactive) or still
+// scheduled, and its window and model are unchanged.
+type pingModelKey struct{}
+
+func (s *Scheduler) guardedPing(rule Rule) PingFunc {
+	return func(ctx context.Context, provider, connID string) error {
+		if s.fresh != nil {
+			now, err := s.fresh(provider)
+			if err != nil {
+				return errors.Join(chat.ErrPingNotSent, err)
+			}
+			if !now.contains(connID, rule) {
+				return ErrPingTargetChanged
+			}
+		}
+		if err := chat.CheckPingTarget(ctx); err != nil {
+			return errors.Join(ErrPingTargetChanged, err)
+		}
+		return s.Ping(context.WithValue(ctx, pingModelKey{}, rule.Model), provider, connID)
+	}
+}
+
+// ErrPingTargetChanged reports a ping dropped because its settings changed
+// while the tick was deciding.
+var ErrPingTargetChanged = errors.New("auto-ping target changed before dispatch")
 
 // firedTTL is how long a slot key is remembered. A slot is only reachable
 // from the three-day window DueSlot walks, so two days of history is more than
@@ -74,6 +109,7 @@ func (s *Scheduler) Tick(ctx context.Context) []error {
 	}
 	s.running = true
 	s.purgeFiredLocked(now)
+	s.purgeCooldownLocked(now)
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -82,26 +118,40 @@ func (s *Scheduler) Tick(ctx context.Context) []error {
 	}()
 
 	var errs []error
-	for _, provider := range Providers {
-		cfg := s.Source(provider)
-		for connID, sched := range cfg.Schedules {
-			if sched == nil {
-				continue
-			}
-			slot := sched.DueSlot(now)
-			if slot == nil || s.Ping == nil {
-				continue
-			}
-			key := provider + ":" + connID + ":" + slot.Key
-			if s.claim(key, now) {
-				continue
-			}
-			if err := s.Ping(ctx, provider, connID); err != nil {
-				errs = append(errs, err)
-			}
+	providers := Providers
+	if s.load != nil {
+		var err error
+		providers, err = s.load()
+		if err != nil {
+			return []error{err}
 		}
 	}
-	errs = append(errs, s.reactiveTick(ctx)...)
+	for _, provider := range providers {
+		cfg := s.Source(provider)
+		cfg.each(false, func(connID string, rule Rule) {
+			account := provider + ":" + connID
+			if s.Ping == nil || s.inCooldown(account, now) {
+				return
+			}
+			slot := rule.Schedule.DueSlot(now)
+			if slot == nil {
+				return
+			}
+			key := provider + ":" + rule.scheduleDedupeKey(connID, slot.Key)
+			if s.claim(key, now) {
+				return
+			}
+			if err := s.guardedPing(rule)(ctx, provider, connID); err != nil {
+				errs = append(errs, err)
+				if localRejection(err) {
+					s.unclaim(key)
+				} else {
+					s.setCooldown(account, ReactiveCooldownEnd(now, 0))
+				}
+			}
+		})
+	}
+	errs = append(errs, s.reactiveTick(ctx, providers)...)
 	return errs
 }
 
@@ -109,11 +159,45 @@ func (s *Scheduler) Tick(ctx context.Context) []error {
 func (s *Scheduler) claim(key string, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fired == nil {
+		s.fired = map[string]time.Time{}
+	}
 	if at, ok := s.fired[key]; ok && now.Sub(at) <= firedTTL {
 		return true
 	}
 	s.fired[key] = now
 	return false
+}
+
+func (s *Scheduler) unclaim(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.fired, key)
+}
+
+func (s *Scheduler) inCooldown(account string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return now.Before(s.cooldown[account])
+}
+
+func (s *Scheduler) setCooldown(account string, until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cooldown == nil {
+		s.cooldown = map[string]time.Time{}
+	}
+	if until.After(s.cooldown[account]) {
+		s.cooldown[account] = until
+	}
+}
+
+func (s *Scheduler) purgeCooldownLocked(now time.Time) {
+	for k, until := range s.cooldown {
+		if !now.Before(until) {
+			delete(s.cooldown, k)
+		}
+	}
 }
 
 // purgeFiredLocked drops expired entries. It runs once at the top of Tick
@@ -153,4 +237,8 @@ func (s *Scheduler) now() time.Time {
 		return s.Now()
 	}
 	return time.Now()
+}
+
+func localRejection(err error) bool {
+	return errors.Is(err, ErrPingTargetChanged) || errors.Is(err, chat.ErrPingNotSent)
 }

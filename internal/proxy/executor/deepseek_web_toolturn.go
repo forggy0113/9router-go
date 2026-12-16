@@ -77,6 +77,9 @@ func deepSeekToolTurnToClient(
 	calls := deepSeekExtractToolCalls(text, envelope.Tools, nonce)
 	if len(calls) == 0 && nonce != "" && reissue != nil &&
 		deepSeekHasMalformedToolIntent(text, envelope.Tools) {
+		if proxy.ReplayDisabled(req.Ctx) {
+			return accumulator, deepSeekFailure(http.StatusBadGateway, "deepseek-web: the model emitted an invalid tool call")
+		}
 		// The model expressed a tool call the parser could not bind: markup, or
 		// an envelope quoting a tool the client declared. Upstream retries the
 		// turn once on a fresh session with the contract restated, and so does

@@ -196,3 +196,19 @@ func requestAutoclawRefresh(ctx context.Context, client *http.Client, baseURL, p
 		ExpiresIn:    20 * 60 * 60,
 	}, 0, nil
 }
+
+// SetAutoClawGrant keeps the executor's pipe credential and OAuth grant in sync.
+func SetAutoClawGrant(data map[string]any, refreshToken string) {
+	grant := strings.TrimPrefix(refreshToken, "Bearer ")
+	if grant == "" {
+		return
+	}
+	key, _ := data["apiKey"].(string)
+	_, suffix, ok := strings.Cut(key, "|")
+	if !ok {
+		psd, _ := data["providerSpecificData"].(map[string]any)
+		device, _ := psd["deviceId"].(string)
+		suffix = device + "|" + autoclawAppKey
+	}
+	data["apiKey"], data["refreshToken"] = grant+"|"+suffix, grant
+}

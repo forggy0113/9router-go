@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 import {
   ANTIGRAVITY_AMBIGUOUS_PLAN_TIP,
+  defaultReactiveWindow,
   getCodexResetCreditCount,
   getConnectionSecondaryLabel,
   isAmbiguousPlan,
@@ -23,6 +24,13 @@ describe('isAmbiguousPlan', () => {
   })
 })
 
+it('seeds legacy On reset with the provider session key, never an invented window', () => {
+  expect(defaultReactiveWindow('claude')).toBe('session (5h)')
+  expect(defaultReactiveWindow('codex')).toBe('session')
+  expect(defaultReactiveWindow('commandcode-goat')).toBe('Session (5h)')
+  expect(defaultReactiveWindow('unknown')).toBe('')
+})
+
 describe('supportsAutoPing', () => {
   it('admits oauth claude and codex', () => {
     expect(supportsAutoPing(conn({ provider: 'claude', authType: 'oauth' }))).toBe(true)
@@ -36,8 +44,18 @@ describe('supportsAutoPing', () => {
     expect(supportsAutoPing(conn({ provider: 'commandcode-goat' }))).toBe(true)
     expect(supportsAutoPing(conn({ provider: 'commandcode-goat', authType: 'api_key' }))).toBe(true)
   })
-  it('rejects other providers', () => {
-    expect(supportsAutoPing(conn({ provider: 'kiro', authType: 'oauth' }))).toBe(false)
+  it('admits every quota-tracked provider', () => {
+    expect(supportsAutoPing(conn({ provider: 'kiro', authType: 'oauth' }))).toBe(true)
+    expect(supportsAutoPing(conn({ provider: 'deepseek', authType: 'api_key' }))).toBe(true)
+    expect(supportsAutoPing(conn({ provider: 'antigravity', authType: 'oauth' }))).toBe(true)
+  })
+  it('includes tracker rows with header-only quotas and other usage providers', () => {
+    for (const provider of ['github', 'gemini-cli', 'kimi', 'opencode-go', 'custom-header-quota']) {
+      expect(supportsAutoPing(conn({ provider }))).toBe(true)
+    }
+  })
+  it('never offers unsafe egress', () => {
+    expect(supportsAutoPing(conn({ provider: 'gemini-web' }))).toBe(false)
   })
 })
 

@@ -132,7 +132,7 @@ func cursorDo(ctx context.Context, method, url string, headers map[string]string
 		req.Header.Set(k, v)
 	}
 	client := &http.Client{Timeout: usageHTTPTimeout}
-	resp, err := client.Do(req)
+	resp, err := doUsageRequest(req, client)
 	if err != nil {
 		return 0, nil, err
 	}

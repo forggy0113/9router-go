@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"log"
@@ -64,9 +65,13 @@ func SelectConnectionsNeedingRefresh(conns []*models.ProviderConnection, now tim
 			RefreshToken string         `json:"refreshToken"`
 			ExpiresAt    string         `json:"expiresAt"`
 			PSD          map[string]any `json:"providerSpecificData"`
+			Source       jsontext.Value `json:"sourceConnection"`
 		}
-		if c.Data != "" {
-			_ = json.Unmarshal([]byte(c.Data), &data)
+		if err := json.Unmarshal([]byte(c.Data), &data); err != nil {
+			continue
+		}
+		if _, nested := data.PSD["sourceConnection"]; c.Provider == "agy-acp" && (nested || data.Source != nil) {
+			continue
 		}
 		if !strings.EqualFold(strings.ReplaceAll(c.AuthType, "_", ""), "oauth") {
 			continue
@@ -98,10 +103,12 @@ func SelectConnectionsNeedingRefresh(conns []*models.ProviderConnection, now tim
 	return out
 }
 
+type BackgroundClient func(context.Context, *models.ProviderConnection) (*http.Client, error)
+
 // StartBackgroundRefresh launches the proactive OAuth token refresh loop
 // (upstream backgroundTokenRefresh.js parity). Safe to call multiple times.
 // Fail-open: per-connection and per-tick failures are logged, never fatal.
-func StartBackgroundRefresh(ctx context.Context, repo *db.Repo) {
+func StartBackgroundRefresh(ctx context.Context, repo *db.Repo, resolve BackgroundClient) {
 	bgMu.Lock()
 	if bgStarted {
 		bgMu.Unlock()
@@ -120,13 +127,13 @@ func StartBackgroundRefresh(ctx context.Context, repo *db.Repo) {
 		ticker := time.NewTicker(backgroundRefreshInterval)
 		defer ticker.Stop()
 
-		runBackgroundRefreshTick(ctx, repo)
+		runBackgroundRefreshTick(ctx, repo, resolve)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				runBackgroundRefreshTick(ctx, repo)
+				runBackgroundRefreshTick(ctx, repo, resolve)
 			}
 		}
 	}()
@@ -134,7 +141,7 @@ func StartBackgroundRefresh(ctx context.Context, repo *db.Repo) {
 
 // runBackgroundRefreshTick refreshes every due connection, sequentially with
 // inter-account delays (upstream parity: Google accounts spaced 12s + jitter).
-func runBackgroundRefreshTick(ctx context.Context, repo *db.Repo) {
+func runBackgroundRefreshTick(ctx context.Context, repo *db.Repo, resolve BackgroundClient) {
 	if repo == nil {
 		return
 	}
@@ -146,7 +153,7 @@ func runBackgroundRefreshTick(ctx context.Context, repo *db.Repo) {
 
 	due := SelectConnectionsNeedingRefresh(conns, time.Now())
 	for i, c := range due {
-		refreshBackgroundConnection(ctx, repo, c)
+		refreshBackgroundConnection(ctx, repo, c, resolve)
 		if i < len(due)-1 {
 			delay := backgroundNormalDelay
 			if sensitiveProviders[c.Provider] {
@@ -164,8 +171,8 @@ func runBackgroundRefreshTick(ctx context.Context, repo *db.Repo) {
 // refreshBackgroundConnection refreshes one due connection under the
 // per-connection refresh lock, re-reading the row first so it does not spend
 // a single-use refresh token that a concurrent request already rotated.
-func refreshBackgroundConnection(ctx context.Context, repo *db.Repo, c ConnectionNeedingRefresh) {
-	if repo == nil || c.ID == "" {
+func refreshBackgroundConnection(ctx context.Context, repo *db.Repo, c ConnectionNeedingRefresh, resolve BackgroundClient) {
+	if repo == nil || c.ID == "" || resolve == nil {
 		return
 	}
 	_ = WithRefreshLock(c.ID, func() error {
@@ -182,9 +189,14 @@ func refreshBackgroundConnection(ctx context.Context, repo *db.Repo, c Connectio
 			return nil
 		}
 		fresh := due[0]
+		client, err := resolve(ctx, conn)
+		if err != nil || client == nil {
+			log.Printf("[BG_TOKEN_REFRESH] resolve client failed conn=%s: %v", c.ID, err)
+			return nil
+		}
 
 		result, err := Refresh(ctx, &Params{
-			Client:               defaultRefreshHTTPClient,
+			Client:               client,
 			Provider:             fresh.Provider,
 			RefreshToken:         fresh.RefreshToken,
 			AccessToken:          fresh.AccessToken,
@@ -206,7 +218,7 @@ func refreshBackgroundConnection(ctx context.Context, repo *db.Repo, c Connectio
 				if errors.As(err, &refreshErr) && refreshErr.Status != 0 {
 					status = refreshErr.Status
 				}
-				if until, failures, lockErr := repo.RecordConnectionOAuthFailure(c.ID, status, err); lockErr != nil {
+				if until, failures, lockErr := repo.RecordConnectionOAuthFailureIfUnchanged(context.WithoutCancel(ctx), conn, status, err); lockErr != nil {
 					log.Printf("[BG_TOKEN_REFRESH] park failed conn=%s: %v", c.ID, lockErr)
 				} else {
 					log.Printf("[BG_TOKEN_REFRESH] parked conn=%s until=%s failures=%d", c.ID, until.Format(time.RFC3339), failures)
@@ -256,20 +268,18 @@ func refreshBackgroundConnection(ctx context.Context, repo *db.Repo, c Connectio
 			}
 			existing["providerSpecificData"] = psd
 		}
+		if fresh.Provider == "autoclaw" {
+			SetAutoClawGrant(existing, result.RefreshToken)
+		}
+		db.ClearOAuthQuarantine(existing)
 		merged, err := json.Marshal(existing)
 		if err != nil {
 			log.Printf("[BG_TOKEN_REFRESH] marshal failed conn=%s: %v", c.ID, err)
 			return nil
 		}
-		if err := repo.UpdateConnectionData(ctx, c.ID, string(merged)); err != nil {
+		if err := repo.UpdateOAuthDataIfUnchanged(context.WithoutCancel(ctx), conn, string(merged)); err != nil {
 			log.Printf("[BG_TOKEN_REFRESH] persist failed conn=%s: %v", c.ID, err)
 			return nil
-		}
-		// A successful refresh sheds the quarantine marker so the account is
-		// selectable again on the next tick instead of staying parked out of
-		// rotation for the rest of the cooldown window.
-		if err := repo.ClearConnectionOAuthLock(c.ID); err != nil {
-			log.Printf("[BG_TOKEN_REFRESH] clear lock failed conn=%s: %v", c.ID, err)
 		}
 		log.Printf("[BG_TOKEN_REFRESH] refreshed conn=%s provider=%s", c.ID, fresh.Provider)
 		return nil

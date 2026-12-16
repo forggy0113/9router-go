@@ -35,24 +35,17 @@ func (h *DashboardHandler) HandleExportDatabase(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	scope, err := scopeFromQuery(r.URL.RawQuery)
+	if err != nil {
+		writePlainError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	payload, err := h.exportDatabase(r.Context())
 	if err != nil {
 		writePlainError(w, http.StatusInternalServerError, "Failed to export database")
 		return
 	}
-
-	// ?scope=<sections>&provider=<ids> scopes the download by section and
-	// provider (9router-pro pro.5). An unknown section is refused: a typo
-	// would otherwise download a near-empty backup, and restoring one
-	// destroys what it does not carry. An unknown provider is not an error
-	// — it simply exports no rows of that kind.
-	for _, section := range csvList(r.URL.Query().Get("scope")) {
-		if _, ok := backupSectionKeys[section]; !ok {
-			writePlainError(w, http.StatusBadRequest, "unknown backup section: "+section)
-			return
-		}
-	}
-	applyExportScope(payload, r.URL.Query())
+	applyExportScope(payload, scope)
 
 	nowStr := time.Now().Format("2006-01-02")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="9router-backup-%s.json"`, nowStr))
@@ -113,8 +106,15 @@ func (h *DashboardHandler) HandleImportDatabase(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	scope := scopeFromPayload(payload)
-	payloadKeysInScope(payload, scope)
+	scope, err := scopeFromPayload(payload)
+	if err != nil {
+		writePlainError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := payloadKeysInScope(payload, scope); err != nil {
+		writePlainError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	dryRun := isDryRun(r)
 	if !dryRun {
 		// Every import first takes a safety snapshot: the restore wipes the
@@ -148,7 +148,7 @@ func (h *DashboardHandler) HandleImportDatabase(w http.ResponseWriter, r *http.R
 // databaseExport is the backup payload shape shared with the Next dashboard so
 // a backup taken on one runtime restores on the other.
 type databaseExport struct {
-	Settings            map[string]any   `json:"settings,omitempty"`
+	Settings            map[string]any   `json:"settings,omitzero"`
 	ProviderConnections []map[string]any `json:"providerConnections"`
 	ProviderNodes       []map[string]any `json:"providerNodes"`
 	ProxyPools          []map[string]any `json:"proxyPools"`
@@ -202,8 +202,8 @@ func (h *DashboardHandler) exportDatabase(ctx context.Context) (*databaseExport,
 	if err != nil {
 		return nil, err
 	}
-	if len(settings) > 0 {
-		out.Settings = stripSecretSettings(settings)
+	if sanitized := stripSecretSettings(settings); len(sanitized) > 0 {
+		out.Settings = sanitized
 	}
 
 	if out.ProviderConnections, err = selectRows(tx,
@@ -349,7 +349,7 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 		}
 	}
 
-	if settings, ok := payload["settings"].(map[string]any); ok && len(settings) > 0 {
+	if settings, ok := payload["settings"].(map[string]any); ok && (len(settings) > 0 || len(scope.Sections) > 0) {
 		restored := make(map[string]any, len(settings)+len(liveSecrets))
 		for k, v := range settings {
 			restored[k] = v
@@ -374,6 +374,16 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 		}
 	}
 
+	// After the scoped delete, a conflicting ID may belong to a different
+	// provider. A plain insert rejects it and rolls the entire restore back.
+	insertConnection := `INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	if len(scope.Providers) == 0 {
+		insertConnection += ` ON CONFLICT(id) DO UPDATE SET
+			 provider=excluded.provider, authType=excluded.authType, name=excluded.name, email=excluded.email,
+			 priority=excluded.priority, isActive=excluded.isActive, data=excluded.data,
+			 createdAt=excluded.createdAt, updatedAt=excluded.updatedAt`
+	}
 	connections, _ := payload["providerConnections"].([]any)
 	for _, item := range connections {
 		c, ok := item.(map[string]any)
@@ -381,12 +391,7 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 			continue
 		}
 		data := restData(c, "id", "provider", "authType", "name", "email", "priority", "isActive", "createdAt", "updatedAt")
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
-			 provider=excluded.provider, authType=excluded.authType, name=excluded.name, email=excluded.email,
-			 priority=excluded.priority, isActive=excluded.isActive, data=excluded.data,
-			 createdAt=excluded.createdAt, updatedAt=excluded.updatedAt`,
+		if _, err := tx.ExecContext(ctx, insertConnection,
 			c["id"], c["provider"], stringDefault(c["authType"], "oauth"), stringDefault(c["name"], nil),
 			stringDefault(c["email"], nil), c["priority"], boolValue(c["isActive"]), data,
 			stringDefault(c["createdAt"], nowISO()), stringDefault(c["updatedAt"], nowISO()),

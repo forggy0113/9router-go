@@ -262,7 +262,7 @@ func TestStreamPromptDrainsQueuedNotifications(t *testing.T) {
 		})
 		for i := range 30 {
 			var texts []string
-			err := streamPromptOnce(context.Background(), c, "s-1", []PromptBlock{{Type: "text", Text: "hi"}}, nil, func(ev TurnEvent) {
+			err := (&TurnOptions{}).streamPromptOnce(context.Background(), c, "s-1", []PromptBlock{{Type: "text", Text: "hi"}}, nil, func(ev TurnEvent) {
 				if ev.Kind == UpdateText {
 					texts = append(texts, ev.Text)
 				}
@@ -281,7 +281,7 @@ func TestStreamPromptDrainsQueuedNotifications(t *testing.T) {
 			return singleChunkAndEndTurn(id, "Checking model and configuration in the background...")
 		})
 		for i := range 30 {
-			err := streamPrompt(context.Background(), c, "s-1", []PromptBlock{{Type: "text", Text: "hi"}}, nil, func(TurnEvent) {})
+			err := (&TurnOptions{}).streamPrompt(context.Background(), c, "s-1", []PromptBlock{{Type: "text", Text: "hi"}}, nil, func(TurnEvent) {})
 			if !errors.Is(err, ErrStall) {
 				t.Fatalf("iter %d: error = %v, want ErrStall", i, err)
 			}
@@ -295,7 +295,7 @@ func TestStreamPromptDrainsQueuedNotifications(t *testing.T) {
 		for i := range 30 {
 			want := fmt.Sprintf("turn-%d", i)
 			var got strings.Builder
-			err := streamPromptOnce(context.Background(), c, "s-1", []PromptBlock{{Type: "text", Text: want}}, nil, func(ev TurnEvent) {
+			err := (&TurnOptions{}).streamPromptOnce(context.Background(), c, "s-1", []PromptBlock{{Type: "text", Text: want}}, nil, func(ev TurnEvent) {
 				if ev.Kind == UpdateText {
 					got.WriteString(ev.Text)
 				}

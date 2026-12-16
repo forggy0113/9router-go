@@ -39,7 +39,9 @@ func ForwardKiro(w http.ResponseWriter, req *Request) error {
 			defer func() { _ = crResp.Body.Close() }()
 			return writeKiroCreateResponse(w, req, crResp)
 		}
-		_ = crErr // network failure — continue to legacy
+		if proxy.ReplayDisabled(ctx) {
+			return fmt.Errorf("ForwardKiro: create response: %w", crErr)
+		}
 	}
 
 	resp, err := proxy.ForwardKiro(ctx, req.Client, req.Config, req.APIKey, body, req.IsStream, req.ConnData)
@@ -47,7 +49,7 @@ func ForwardKiro(w http.ResponseWriter, req *Request) error {
 		// auto: a 429 carrying USER_REQUEST_RATE_EXCEEDED means this account is
 		// enrolled in the create_response_api experiment. Fall back in-request
 		// to /v1/responses; never touch generic 429 cooldown/failover.
-		if mode == "auto" && hasConversationState && kiroRateExceededError(err) {
+		if mode == "auto" && hasConversationState && !proxy.ReplayDisabled(ctx) && kiroRateExceededError(err) {
 			crResp, crErr := tryKiroCreateResponse(ctx, req, body)
 			if crResp != nil {
 				defer func() { _ = crResp.Body.Close() }()

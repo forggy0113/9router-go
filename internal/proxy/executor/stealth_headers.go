@@ -7,7 +7,22 @@ import (
 
 	"9router/proxy/internal/proxy"
 	fhttp "github.com/bogdanfinn/fhttp"
+	tls_client "github.com/bogdanfinn/tls-client"
 )
+
+// These clients already reject redirects. Disable HTTP/2 body replay for pings too.
+func stealthDo(client tls_client.HttpClient, req *fhttp.Request) (*fhttp.Response, error) {
+	if proxy.ReplayDisabled(req.Context()) {
+		if err := proxy.ClaimModelDispatch(req.Context()); err != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
+		req.GetBody = nil
+	}
+	return client.Do(req)
+}
 
 // The shared half of every browser-fidelity transport in this package.
 //

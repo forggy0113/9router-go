@@ -288,7 +288,7 @@ func DoRequestWithGzip(ctx context.Context, client *http.Client, method, targetU
 		return doPreparedRequest(ctx, client, method, targetURL, headers, body)
 	}
 	resp, err := doPreparedRequest(ctx, client, method, targetURL, gzipHeaders(headers), compressed)
-	if !gzipRefused(err) {
+	if ReplayDisabled(ctx) || !gzipRefused(err) {
 		return resp, err
 	}
 

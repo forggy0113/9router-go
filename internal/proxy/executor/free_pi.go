@@ -87,7 +87,7 @@ func ForwardFreePi(w http.ResponseWriter, req *Request) error {
 		// status would never be inspected and a 409 would reach the client as a
 		// successful turn carrying an error body.
 		var ue *proxy.UpstreamError
-		if !errors.As(err, &ue) {
+		if proxy.ReplayDisabled(ctx) || !errors.As(err, &ue) {
 			freePiNoteAdGate(err)
 			return err
 		}
@@ -559,6 +559,9 @@ func freePiSessionRotateRetry(ctx context.Context, client *http.Client, req *Req
 // once. A non-nil error means the replay itself failed on the transport or
 // status path; the caller then reports that newer upstream verdict.
 func freePiOwnershipRecovery(ctx context.Context, client *http.Client, req *Request, state freePiSessionState, refusal freePiConversationOwnershipRefusal) (*http.Response, error) {
+	if proxy.ReplayDisabled(ctx) {
+		return nil, nil // Both callers surface the original refusal when recovery is skipped.
+	}
 	log.Info("free-pi", "conversation ownership refused inside a 200 body; recovering once on a fresh session",
 		"account", state.AccountKey, "session", state.SessionID, "status", refusal.status)
 	resp, err := freePiSessionRecovery(ctx, client, req, state, providers.FreePiCodeConcurrentSession)

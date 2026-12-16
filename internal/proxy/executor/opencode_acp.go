@@ -34,12 +34,13 @@ func ForwardOpenCodeACP(w http.ResponseWriter, req *Request) error {
 	prompt := acp.BuildPrompt(&chat, acp.DefaultPreamble)
 
 	opts := opencode.TurnOptions{
-		Home:      opencodeHome(req),
-		WorkDir:   opencodeWorkDir(req),
-		MCPTools:  acp.ToolsFromOpenAI(chat.Tools),
-		MCPSeeded: seedToolResults(chat.Messages),
-		ProxyURL:  req.ProxyURL,
-		APIKey:    req.APIKey,
+		BeforePrompt: proxy.ClaimModelDispatch,
+		Home:         opencodeHome(req),
+		WorkDir:      opencodeWorkDir(req),
+		MCPTools:     acp.ToolsFromOpenAI(chat.Tools),
+		MCPSeeded:    seedToolResults(chat.Messages),
+		ProxyURL:     req.ProxyURL,
+		APIKey:       req.APIKey,
 	}
 	if v, ok := req.ConnData["opencodePath"].(string); ok && v != "" {
 		opts.Binary = v

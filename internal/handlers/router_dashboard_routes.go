@@ -97,6 +97,7 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	// route for the same reason as api-keys above.
 	r.Get("/api/usage/autoclaw-credits", dashH.HandleGetAutoClawCredits)
 	r.Get("/api/usage/{connectionId}", dashH.HandleGetConnectionUsage)
+	r.Get("/api/usage/{connectionId}/auto-ping", dashH.HandleGetAutoPing)
 
 	r.Get("/api/usage/{connectionId}/reset-credits", dashH.HandleListCodexResetCredits)
 	r.Post("/api/usage/{connectionId}/reset-credits/consume", dashH.HandleConsumeCodexResetCredit)

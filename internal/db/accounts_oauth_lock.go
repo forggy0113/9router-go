@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 )
 
@@ -311,6 +312,56 @@ func (r *Repo) RecordConnectionOAuthFailure(connID string, status int, err error
 		return time.Time{}, 0, fmt.Errorf("lock connection oauth %s: %w", connID, execErr)
 	}
 	return until, failures, nil
+}
+
+// RecordConnectionOAuthFailureIfUnchanged parks a connection only when its row
+// still matches the pre-exchange snapshot, so a dead-grant error from an
+// in-flight refresh can never park a concurrently rebound or reconnected row.
+func (r *Repo) RecordConnectionOAuthFailureIfUnchanged(ctx context.Context, before *models.ProviderConnection, status int, cause error) (time.Time, int, error) {
+	if before == nil || before.ID == "" || cause == nil {
+		return time.Time{}, 0, nil
+	}
+	raw, ok := decodeObject(before.Data)
+	if !ok {
+		return time.Time{}, 0, fmt.Errorf("lock connection oauth %s: decode snapshot", before.ID)
+	}
+	now := time.Now().UTC()
+	lockedUntil, _ := readTimestampField(raw, "oauthLockedUntil")
+	failures := 0
+	if count, ok := raw["oauthFailureCount"].(float64); ok && count >= 0 {
+		failures = int(count)
+	}
+	if !lockedUntil.After(now) {
+		failures++
+	}
+	until := now.Add(OAuthLockDelay(failures))
+	stamp := now.Format(time.RFC3339)
+	raw["oauthLockedUntil"] = until.UTC().Format(time.RFC3339)
+	raw["oauthFailureCount"] = failures
+	raw["lastError"] = map[string]any{
+		"status":    status,
+		"message":   cause.Error(),
+		"timestamp": stamp,
+	}
+	if providers.IsRefreshGrantDead(cause) {
+		raw["testStatus"] = providers.StatusReauthRequired
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return time.Time{}, 0, fmt.Errorf("lock connection oauth %s: marshal: %w", before.ID, err)
+	}
+	if err := r.UpdateOAuthDataIfUnchanged(ctx, before, string(encoded)); err != nil {
+		return time.Time{}, 0, err
+	}
+	return until, failures, nil
+}
+
+// ClearOAuthQuarantine updates the credential payload before its guarded write.
+func ClearOAuthQuarantine(data map[string]any) {
+	data["oauthLockedUntil"], data["oauthFailureCount"] = nil, 0
+	if data["testStatus"] == providers.StatusReauthRequired {
+		data["testStatus"] = nil
+	}
 }
 
 // ClearConnectionOAuthLock releases the park once the account refreshed again,

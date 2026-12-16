@@ -96,7 +96,7 @@ func TestHandleGetConnectionUsage_AGYACPShowsHydrogen(t *testing.T) {
 }
 
 func TestAntigravityUsageToken_AGYACPSourceReference(t *testing.T) {
-	repo, cleanup := setupTestDB(t)
+	chatH, repo, cleanup := newReactiveAdapterEnv(t)
 	t.Cleanup(cleanup)
 	if err := repo.CreateProviderConnectionFull(context.Background(),
 		"ag-source", "antigravity", "oauth", "AG", nil,
@@ -105,12 +105,22 @@ func TestAntigravityUsageToken_AGYACPSourceReference(t *testing.T) {
 		t.Fatalf("seed source connection: %v", err)
 	}
 
-	h := &DashboardHandler{Repo: repo}
+	h := &DashboardHandler{Repo: repo, ChatH: chatH}
 	token, project := h.antigravityUsageToken(context.Background(), "agy-acp", map[string]any{
 		"providerSpecificData": map[string]any{"sourceConnection": "ag-source"},
 	})
 	if token != "source-tok" || project != "source-proj" {
 		t.Errorf("agy-acp source credentials = (%q, %q), want (source-tok, source-proj)", token, project)
+	}
+	conflict := map[string]any{
+		"accessToken": "inline", "sourceConnection": "ag-source",
+		"providerSpecificData": map[string]any{"sourceConnection": "other"},
+	}
+	for _, ctx := range []context.Context{t.Context(), context.WithValue(t.Context(), usageScopeKey{}, &usageScope{})} {
+		token, project, err := h.antigravityUsageTokenErr(ctx, "agy-acp", conflict)
+		if err != nil || token != "source-tok" || project != "source-proj" {
+			t.Errorf("quota did not use the top-level ACP source: %v", err)
+		}
 	}
 }
 

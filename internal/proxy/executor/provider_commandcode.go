@@ -257,7 +257,7 @@ func ForwardCommandcode(w http.ResponseWriter, req *Request) error {
 	_ = json.Unmarshal(reqBody, &envelope)
 	for attempt := 0; ; attempt++ {
 		err = forwardCommandcodeOnce(ctx, w, req, reqBody, envelope.ThreadID, oreq.Model)
-		if attempt >= commandcodeMaxRetries || !isCommandcodeRetryable(err) {
+		if attempt >= commandcodeMaxRetries || !isCommandcodeRetryable(err) || proxy.ReplayDisabled(ctx) {
 			return err
 		}
 		timer := time.NewTimer(time.Duration(attempt+1) * time.Second)
@@ -307,7 +307,7 @@ func forwardCommandcodeOnce(ctx context.Context, w http.ResponseWriter, req *Req
 	if r.Header.Get("Accept-Encoding") == "" {
 		r.Header.Set("Accept-Encoding", "identity")
 	}
-	resp, err := req.Client.Do(r)
+	resp, err := proxy.DoHTTP(req.Client, r)
 	if err != nil {
 		return fmt.Errorf("upstream request failed: %w", err)
 	}

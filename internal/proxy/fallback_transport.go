@@ -37,6 +37,10 @@ func (t *FallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	if ReplayDisabled(req.Context()) {
+		// Buffering would restore GetBody, enabling retries below this transport.
+		return base.RoundTrip(withoutRewind(req))
+	}
 	direct := t.Direct
 	if direct == nil {
 		direct = defaultDirect()

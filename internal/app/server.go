@@ -129,7 +129,9 @@ func ProvideServer(p ServerParams) *http.Server {
 			// one worker per process, shared by the endpoints and this loop, so
 			// a "Sync now" press and the periodic pass cannot overlap.
 			dashboard.StartJailbreakSync(p.Repo, shutdown.Context())
-			oauth.StartBackgroundRefresh(shutdown.Context(), p.Repo)
+			if p.ChatHandler != nil {
+				oauth.StartBackgroundRefresh(shutdown.Context(), p.Repo, p.ChatHandler.OAuthClient)
+			}
 			// Claim Qoder daily credits on boot and every 30 minutes.
 			startQoderCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
 			// Claim MiniMax Code daily check-in credits on the same cadence.
@@ -253,12 +255,7 @@ func startAutoPingScheduler(ctx context.Context, repo *db.Repo, chatH *chat.Chat
 	if repo == nil || chatH == nil {
 		return
 	}
-	sched := schedule.NewScheduler(
-		schedule.ConfigSourceFromSettings(func() (map[string]any, error) {
-			return repo.GetSettingsRaw()
-		}),
-		schedule.PingFuncFromChat(chatH),
-	)
+	sched := schedule.NewSettingsScheduler(repo.GetSettingsRaw, chatH)
 	// Opt-in reactive auto-ping ("On reset"): the scheduler decides when a
 	// connection is due from the quota window it observes; the adapter reads
 	// that window through the connection's own scoped client.

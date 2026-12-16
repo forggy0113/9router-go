@@ -130,7 +130,14 @@ func fetchMiniMaxCodeUsage(ctx context.Context, provider, accessToken, userID st
 			}
 		}
 		for _, w := range windows {
-			quotas[w.name] = w
+			// A missing end time parses as the Unix epoch, not a real reset.
+			if reset, _ := w.resetAt.(string); parseReactiveTime(reset).Unix() <= 0 {
+				w.resetAt = nil
+			}
+			quotas[w.name] = map[string]any{
+				"name": w.name, "used": 100 - w.remaining, "total": float64(100),
+				"remaining": w.remaining, "remainingPercentage": w.remaining, "resetAt": w.resetAt,
+			}
 		}
 	}
 	if len(quotas) == 0 {
@@ -460,6 +467,9 @@ var borrowMiniMaxLease = func(ctx context.Context, data map[string]any) (string,
 // leaves the data untouched, so the existing failure path answers unchanged.
 func applyMiniMaxLeaseForUsage(ctx context.Context, provider, authType string, data map[string]any) bool {
 	if provider != "minimax-code" && provider != "minimax-code-global" {
+		return false
+	}
+	if access, _ := data["accessToken"].(string); data == nil || strings.TrimSpace(access) != "" {
 		return false
 	}
 	psd, _ := data["providerSpecificData"].(map[string]any)

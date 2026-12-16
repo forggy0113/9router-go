@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy"
 	"9router/proxy/internal/updater"
 	"context"
 	"errors"
@@ -243,5 +244,20 @@ func TestRefreshCline_FallsBackToExpiresInWhenExpiresAtInvalidOrPast(t *testing.
 				t.Fatalf("ExpiresIn = %d, want %d", res.ExpiresIn, tc.want)
 			}
 		})
+	}
+}
+
+func TestRefreshClineNeverReplaysStrictClient(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("strict refresh retried directly")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer upstream.Close()
+	setTempClineConfig(t, "cline", upstream.URL)
+	client := &http.Client{Transport: clineRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody, Header: make(http.Header), Request: r}, nil
+	})}
+	if _, err := RefreshCline(t.Context(), &Params{Client: proxy.ForbidDirectReplay(client), Provider: "cline", RefreshToken: "old"}); err == nil {
+		t.Error("accepted a proxy refusal")
 	}
 }

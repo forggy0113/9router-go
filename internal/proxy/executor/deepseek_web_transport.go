@@ -141,7 +141,7 @@ func (t *deepSeekTransport) seedCookie(origin, cookie string) {
 // reads the first value, which would be the stale one.
 func (t *deepSeekTransport) do(ctx context.Context, request *fhttp.Request) (*fhttp.Response, error) {
 	request.Header.Del("cookie")
-	return t.client.Do(request)
+	return stealthDo(t.client, request)
 }
 
 // send issues one request and answers with the response in the shape the rest

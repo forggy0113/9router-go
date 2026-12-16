@@ -5,12 +5,14 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"9router/proxy/internal/db"
+	"9router/proxy/internal/handlers/chat"
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
@@ -130,7 +132,7 @@ func isUsageRefreshable(conn *models.ProviderConnection, raw map[string]any) boo
 // `async refreshCredentials() { return null; }` — so asking it is a guaranteed
 // failure that logs on every panel open.
 func canAttemptRefresh(conn *models.ProviderConnection, raw map[string]any) bool {
-	return isUsageRefreshable(conn, raw) && oauth.Get(providers.ResolveAlias(conn.Provider)) != nil
+	return isUsageRefreshable(conn, raw) && chat.CanRefreshInline(conn.Provider, raw) && oauth.Get(providers.ResolveAlias(conn.Provider)) != nil
 }
 
 // markDeadGrant records a refresh the provider refused in a way only a re-login
@@ -151,7 +153,16 @@ func (h *DashboardHandler) markDeadGrant(conn *models.ProviderConnection, refres
 	if errors.As(refreshErr, &refreshErrType) {
 		status = refreshErrType.Status
 	}
-	until, failures, err := h.Repo.RecordConnectionOAuthFailure(conn.ID, status, refreshErr)
+	var (
+		until    time.Time
+		failures int
+		err      error
+	)
+	if chat.UsesOAuthSnapshotCAS(conn.Provider) {
+		until, failures, err = h.Repo.RecordConnectionOAuthFailureIfUnchanged(context.Background(), conn, status, refreshErr)
+	} else {
+		until, failures, err = h.Repo.RecordConnectionOAuthFailure(conn.ID, status, refreshErr)
+	}
 	if err != nil {
 		log.Warn("usage", "record dead oauth grant failed", "provider", conn.Provider, "conn", conn.ID, "error", err)
 		return
@@ -178,7 +189,10 @@ func (h *DashboardHandler) adoptStoredUsageCredentials(ctx context.Context, conn
 	if err != nil || latest == nil {
 		return creds
 	}
-	stored, _ := latestStoredCredentials(latest)
+	stored, decodeErr := latestStoredCredentials(latest)
+	if conn.Provider == "agy-acp" && (decodeErr != nil || latest.Provider != conn.Provider || !chat.CanRefreshInline(conn.Provider, stored.raw)) {
+		return usageCredentials{} // This snapshot no longer owns the grant.
+	}
 	if stored.refreshToken() == "" || stored.refreshToken() == creds.refreshToken() {
 		return creds
 	}
@@ -186,6 +200,72 @@ func (h *DashboardHandler) adoptStoredUsageCredentials(ctx context.Context, conn
 		"provider", conn.Provider, "conn", conn.ID)
 	creds.adoptedRefreshToken = stored.refreshToken()
 	return creds
+}
+
+// adoptStoredUsageSnapshot re-reads the connection row inside the refresh lock
+// and returns the snapshot to CAS against, the credentials to spend, and
+// whether another writer already persisted a fresh token that satisfies this
+// caller without issuing another OAuth exchange.
+func (h *DashboardHandler) adoptStoredUsageSnapshot(conn *models.ProviderConnection, creds usageCredentials) (*models.ProviderConnection, usageCredentials, bool) {
+	if h.Repo == nil || conn == nil || conn.ID == "" {
+		return conn, creds, false
+	}
+	latest, err := h.Repo.GetProviderConnectionByID(conn.ID)
+	if err != nil || latest == nil {
+		if chat.UsesOAuthSnapshotCAS(conn.Provider) {
+			return nil, usageCredentials{}, false
+		}
+		return conn, creds, false
+	}
+	if db.ConnectionRequiresReauth(latest.Data) {
+		return nil, usageCredentials{}, false
+	}
+	stored, decodeErr := latestStoredCredentials(latest)
+	alreadyFresh := decodeErr == nil && stored.raw != nil && stored.accessToken() != "" && !stored.needsRefresh() &&
+		(creds.needsRefresh() || stored.accessToken() != creds.accessToken() || stored.refreshToken() != creds.refreshToken())
+	if chat.UsesOAuthSnapshotCAS(conn.Provider) {
+		if decodeErr != nil || latest.Provider != conn.Provider || latest.IsActive != 1 || stored.raw == nil || !canAttemptRefresh(latest, stored.raw) {
+			return nil, usageCredentials{}, false // This snapshot no longer owns the grant.
+		}
+		if alreadyFresh {
+			return latest, stored, true
+		}
+		if stored.refreshToken() != creds.refreshToken() {
+			log.Warn("usage", "adopting rotated refresh token from stored row",
+				"provider", conn.Provider, "conn", conn.ID)
+		}
+		return latest, stored, false
+	}
+	if alreadyFresh {
+		return latest, stored, true
+	}
+	if stored.refreshToken() == "" || stored.refreshToken() == creds.refreshToken() {
+		return conn, creds, false
+	}
+	log.Warn("usage", "adopting rotated refresh token from stored row",
+		"provider", conn.Provider, "conn", conn.ID)
+	creds.adoptedRefreshToken = stored.refreshToken()
+	return conn, creds, false
+}
+
+func syncAdoptedUsageCredentials(dst map[string]any, provider string, src map[string]any) {
+	if dst == nil || src == nil {
+		return
+	}
+	prevAccess, _ := dst["accessToken"].(string)
+	nextAccess, _ := src["accessToken"].(string)
+	if nextAccess != "" {
+		oauth.SyncMirroredAPIKey(dst, provider, prevAccess, nextAccess)
+		dst["accessToken"] = nextAccess
+	}
+	if nextKey, _ := src["apiKey"].(string); nextKey != "" && (nextAccess == "" || provider == "autoclaw") {
+		dst["apiKey"] = nextKey
+	}
+	for _, key := range []string{"refreshToken", "expiresAt", "expiresIn", "projectId"} {
+		if v, ok := src[key]; ok {
+			dst[key] = v
+		}
+	}
 }
 
 // latestStoredCredentials decodes the token material a freshly read row
@@ -229,13 +309,109 @@ func (h *DashboardHandler) runUsageRefresh(ctx context.Context, conn *models.Pro
 			}
 		}
 	}
-	creds = h.adoptStoredUsageCredentials(ctx, conn, creds)
-	result, err := h.refreshUsageCredentials(ctx, conn, creds, nil)
-	if err != nil {
-		h.markDeadGrant(conn, err)
-		return usageRefreshOutcome{attempted: true, err: err}
+	// Coordinate with the chat handler's per-connection single-flight slot so a
+	// usage refresh and concurrent chat/auto-ping refresh never spend the same
+	// single-use refresh token twice.
+	var refreshed bool
+	outcome := oauth.RunRefresh(conn.ID,
+		func() (bool, error) { return true, nil },
+		func() (string, error) {
+			target, adopted, alreadyFresh := h.adoptStoredUsageSnapshot(conn, creds)
+			if target == nil || adopted.raw == nil {
+				return "", errReactiveAuthExpired
+			}
+			refreshCtx := ctx
+			if _, scoped := ctx.Value(usageScopeKey{}).(*usageScope); scoped && target != conn {
+				var ok bool
+				refreshCtx, ok = h.sourceRefreshScope(ctx, target)
+				if !ok {
+					return "", fmt.Errorf("%s: connection %q egress unavailable", target.Provider, target.ID)
+				}
+			}
+			if alreadyFresh {
+				syncAdoptedUsageCredentials(creds.raw, conn.Provider, adopted.raw)
+				refreshed = true
+				return adopted.accessToken(), nil
+			}
+			// The ACP row can change independently while we queue for its source's lock.
+			if err := chat.CheckRefreshTarget(refreshCtx, target.ID); err != nil {
+				return "", err
+			}
+			result, err := h.refreshUsageCredentials(refreshCtx, target, adopted, scopedUsageClient(refreshCtx, nil))
+			if err != nil {
+				h.markDeadGrant(target, err)
+				return "", err
+			}
+			if result == nil {
+				return "", nil
+			}
+			if target != conn {
+				syncAdoptedUsageCredentials(creds.raw, conn.Provider, adopted.raw)
+			}
+			refreshed = true
+			return result.AccessToken, nil
+		},
+	)
+	if outcome.Err != nil {
+		return usageRefreshOutcome{attempted: true, err: outcome.Err}
 	}
-	return usageRefreshOutcome{attempted: true, refreshed: result != nil}
+	if !outcome.Led && outcome.Token != "" {
+		// Another caller won the flight and persisted a fresh token: adopt it
+		// into the caller's in-memory credential map.
+		stored, _ := creds.raw["accessToken"].(string)
+		oauth.SyncMirroredAPIKey(creds.raw, conn.Provider, stored, outcome.Token)
+		creds.raw["accessToken"] = outcome.Token
+		refreshed = true
+	}
+	return usageRefreshOutcome{attempted: true, refreshed: refreshed}
+}
+
+// refreshScopedUsageCredentials routes scoped (reactive auto-ping) OAuth
+// refreshes through the chat handler's single-flight RefreshOAuthForClient so
+// auto-ping and chat share one refresh lock and the connection's scoped egress.
+func (h *DashboardHandler) refreshScopedUsageCredentials(ctx context.Context, conn *models.ProviderConnection, data map[string]any, client *http.Client) error {
+	if db.ConnectionRequiresReauth(conn.Data) {
+		return errReactiveAuthExpired
+	}
+	current, _ := data["accessToken"].(string)
+	if _, _, err := h.ChatH.RefreshOAuthForClient(chat.WithStrictOAuthEgress(ctx), client, conn.ID, current); err != nil {
+		return err
+	}
+	// A shared flight returns a token, not its current owner or egress.
+	if err := chat.CheckPingTarget(ctx); err != nil {
+		return err
+	}
+	latest, fresh, err := h.usageAfterRefresh(conn, true)
+	if err != nil {
+		return err
+	}
+	if db.ConnectionRequiresReauth(latest.Data) {
+		return errReactiveAuthExpired
+	}
+	if _, ok := h.sourceRefreshScope(ctx, latest); !ok {
+		return fmt.Errorf("%s: connection %q egress unavailable", latest.Provider, latest.ID)
+	}
+	clear(data)
+	maps.Copy(data, fresh)
+	return nil
+}
+
+func (h *DashboardHandler) usageAfterRefresh(conn *models.ProviderConnection, refreshed bool) (*models.ProviderConnection, map[string]any, error) {
+	latest, err := h.Repo.GetProviderConnectionByID(conn.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if latest == nil || latest.Provider != conn.Provider || latest.AuthType != conn.AuthType || latest.IsActive != 1 || !refreshed && latest.Data != conn.Data {
+		return nil, nil, errReactiveAuthExpired
+	}
+	stored, err := latestStoredCredentials(latest)
+	if err != nil {
+		return nil, nil, err
+	}
+	if stored.raw == nil || !chat.CanRefreshInline(conn.Provider, stored.raw) {
+		return nil, nil, errReactiveAuthExpired
+	}
+	return latest, stored.raw, nil
 }
 
 // refresh exchanges the refresh token and persists the rotated credentials.
@@ -262,12 +438,14 @@ func (h *DashboardHandler) refreshUsageCredentials(ctx context.Context, conn *mo
 	if result == nil || result.AccessToken == "" {
 		return nil, nil
 	}
-	h.persistUsageTokens(ctx, conn, creds.raw, result)
+	if err := h.persistUsageTokens(ctx, conn, creds.raw, result); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
 // persistUsageTokens stores the refreshed token material back on the row.
-func (h *DashboardHandler) persistUsageTokens(ctx context.Context, conn *models.ProviderConnection, raw map[string]any, result *oauth.TokenResult) {
+func (h *DashboardHandler) persistUsageTokens(ctx context.Context, conn *models.ProviderConnection, raw map[string]any, result *oauth.TokenResult) error {
 	// Kiro writes its OAuth token into both fields on login (HandleKiroAPIKey,
 	// HandleKiroImport), so apiKey mirrors accessToken there. Rotating only
 	// accessToken would leave the stale copy in place for every reader that takes
@@ -288,9 +466,14 @@ func (h *DashboardHandler) persistUsageTokens(ctx context.Context, conn *models.
 	if result.ProjectID != "" {
 		raw["projectId"] = result.ProjectID
 	}
-	if encoded, err := json.Marshal(raw); err == nil {
-		_ = h.Repo.UpdateConnectionData(ctx, conn.ID, string(encoded))
+	if chat.UsesOAuthSnapshotCAS(conn.Provider) {
+		return chat.CommitOAuthSnapshot(ctx, h.Repo, conn, raw)
 	}
+	encoded, err := json.Marshal(raw)
+	if err == nil {
+		_ = h.Repo.UpdateConnectionData(context.WithoutCancel(ctx), conn.ID, string(encoded))
+	}
+	return nil
 }
 
 // =============================================================================

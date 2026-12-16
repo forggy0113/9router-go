@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy"
 )
 
 // deepSeekFirstMessageFingerprint is the stable identity of a conversation
@@ -121,7 +122,7 @@ func ForwardDeepSeekWeb(w http.ResponseWriter, req *Request) error {
 		// draining the stream, not by asking the upstream not to send one.
 		Stream: true,
 	})
-	if err != nil && session.claim.reuse && ctx.Err() == nil && !isDeepSeekAuthError(err) {
+	if err != nil && session.claim.reuse && !proxy.ReplayDisabled(ctx) && ctx.Err() == nil && !isDeepSeekAuthError(err) {
 		// The pinned session failed at the HTTP level: the chat was deleted in
 		// the DeepSeek UI, the upstream session expired, or the connection
 		// dropped. None of that is the account being refused — the sibling

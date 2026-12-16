@@ -5,9 +5,13 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
+	"9router/proxy/internal/db"
+	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/oauth"
 )
@@ -62,6 +66,11 @@ func (h *ChatHandler) ForceRefreshOAuthToken(connectionID string) (string, strin
 }
 
 func (h *ChatHandler) refreshOAuthTokenIfExpired(connectionID, currentToken string) (string, string, error) {
+	return h.RefreshOAuthForClient(context.Background(), h.Client, connectionID, currentToken)
+}
+
+// RefreshOAuthForClient shares the rotation lock, but uses the caller's scoped egress.
+func (h *ChatHandler) RefreshOAuthForClient(ctx context.Context, client *http.Client, connectionID, currentToken string) (string, string, error) {
 	if connectionID == "" {
 		return currentToken, "", nil
 	}
@@ -85,10 +94,14 @@ func (h *ChatHandler) refreshOAuthTokenIfExpired(connectionID, currentToken stri
 		func() (bool, error) {
 			needs, pid, rerr := h.oauthRefreshNeeded(connectionID)
 			projectID = pid
+			// A deleted source skips the exchange, but must still fail the flight.
+			if !needs && rerr == nil && isStrictOAuthEgress(ctx) {
+				rerr = CheckRefreshTarget(ctx, connectionID)
+			}
 			return needs, rerr
 		},
 		func() (string, error) {
-			res, rerr := h.refreshOAuthLocked(connectionID, currentToken)
+			res, rerr := h.refreshOAuthLocked(ctx, client, connectionID, currentToken)
 			if rerr != nil {
 				return "", rerr
 			}
@@ -135,7 +148,18 @@ func (h *ChatHandler) refreshOAuthTokenIfExpired(connectionID, currentToken stri
 	// stored accessToken before adopting anything.
 	stored, _, readErr := h.oauthRefreshNeeded(connectionID)
 	if readErr == nil && !stored {
-		if conn, getErr := h.Repo.GetProviderConnectionByID(connectionID); getErr == nil && conn != nil {
+		conn, getErr := h.Repo.GetProviderConnectionByID(connectionID)
+		if isStrictOAuthEgress(ctx) && (getErr != nil || conn == nil || conn.IsActive != 1) {
+			return "", "", fmt.Errorf("OAuth connection %q is unavailable", connectionID)
+		}
+		if getErr == nil && conn != nil {
+			// A reference without a refresh token bypasses refreshOAuthLocked.
+			if conn.Provider == "agy-acp" {
+				var data map[string]any
+				if json.Unmarshal([]byte(conn.Data), &data) != nil || !CanRefreshInline(conn.Provider, data) {
+					return "", "", errNoACPCredentials
+				}
+			}
 			var at string
 			var hasStoredAPIKey bool
 			if probe, ok := probeOAuthConnection(conn.Data); ok {
@@ -201,18 +225,62 @@ func (h *ChatHandler) oauthRefreshNeeded(connectionID string) (needs bool, proje
 	return true, projectID, nil
 }
 
+// OAuthClient resolves strict egress from the same snapshot as the grant.
+func (h *ChatHandler) OAuthClient(ctx context.Context, conn *models.ProviderConnection) (*http.Client, error) {
+	cd, err := h.EffectiveConnectionData(ctx, conn.Provider, conn)
+	if err != nil {
+		return nil, err
+	}
+	return h.PingClient(cd)
+}
+
 // refreshOAuthLocked performs the exchange and persists the result. The caller
 // must hold the connection's refresh lock.
-func (h *ChatHandler) refreshOAuthLocked(connectionID, currentToken string) (oauthTokenResult, error) {
+func (h *ChatHandler) refreshOAuthLocked(ctx context.Context, client *http.Client, connectionID, currentToken string) (oauthTokenResult, error) {
+	strict := isStrictOAuthEgress(ctx)
 	conn, getErr := h.Repo.GetProviderConnectionByID(connectionID)
 	if getErr != nil || conn == nil {
+		if strict {
+			if err := CheckRefreshTarget(ctx, connectionID); err != nil {
+				return oauthTokenResult{}, err
+			}
+			if getErr != nil {
+				return oauthTokenResult{}, fmt.Errorf("OAuth connection %q unavailable: %w", connectionID, getErr)
+			}
+			return oauthTokenResult{}, fmt.Errorf("OAuth connection %q is unavailable", connectionID)
+		}
 		return oauthTokenResult{token: currentToken, passthrough: true}, nil
 	}
 	provider := conn.Provider
 	rawData := conn.Data
 	var connMap map[string]any
 	if err := json.Unmarshal([]byte(rawData), &connMap); err != nil {
+		if strict {
+			return oauthTokenResult{}, fmt.Errorf("%s: decode connection %q: %w", provider, connectionID, err)
+		}
 		return oauthTokenResult{token: currentToken, passthrough: true}, nil
+	}
+	if !CanRefreshInline(provider, connMap) {
+		return oauthTokenResult{}, fmt.Errorf("%s: cannot refresh a referenced grant as inline", provider)
+	}
+	if strict {
+		if connMap["testStatus"] == providers.StatusReauthRequired {
+			return oauthTokenResult{}, fmt.Errorf("%s: connection %q requires reauthorization", provider, connectionID)
+		}
+		if err := CheckRefreshTarget(ctx, connectionID); err != nil {
+			return oauthTokenResult{}, err
+		}
+	}
+	// The default client carries no connection or provider pool assignment.
+	if strict || UsesOAuthSnapshotCAS(provider) || client == nil || client == h.Client {
+		if (handlerutil.IsProbeContext(ctx) || strict) && conn.IsActive != 1 {
+			return oauthTokenResult{}, fmt.Errorf("%s: connection %q is unavailable", provider, connectionID)
+		}
+		freshClient, err := h.OAuthClient(ctx, conn)
+		if err != nil {
+			return oauthTokenResult{}, err
+		}
+		client = freshClient
 	}
 	oauthData := providers.ParseOAuthConnection(connMap)
 	if oauthData == nil || oauthData.RefreshToken == "" {
@@ -225,15 +293,20 @@ func (h *ChatHandler) refreshOAuthLocked(connectionID, currentToken string) (oau
 	if raw, ok := connMap["providerSpecificData"].(map[string]any); ok {
 		connPSD = raw
 	}
-	refreshResult, err := oauth.Refresh(context.Background(), &oauth.Params{
-		Client:               h.Client,
+	// AutoClaw sends the bearer during refresh. Strict callers need the same row as the grant and proxy.
+	bearer := currentToken
+	if strict {
+		bearer = oauthData.AccessToken
+	}
+	refreshResult, err := oauth.Refresh(ctx, &oauth.Params{
+		Client:               client,
 		Provider:             provider,
 		RefreshToken:         oauthData.RefreshToken,
-		AccessToken:          currentToken,
+		AccessToken:          bearer,
 		ProviderSpecificData: oauth.StringMap(connPSD),
 	})
 	if err != nil {
-		h.parkRejectedOAuthAccount(connectionID, err)
+		h.parkRejectedOAuthAccountSnapshot(context.WithoutCancel(ctx), conn, err)
 		return oauthTokenResult{token: currentToken, projectID: projectID, passthrough: true},
 			fmt.Errorf("OAuth refresh for %s: %w", provider, err)
 	}
@@ -256,18 +329,14 @@ func (h *ChatHandler) refreshOAuthLocked(connectionID, currentToken string) (oau
 	if refreshResult.ProjectID != "" {
 		existing["projectId"] = refreshResult.ProjectID
 	}
-	mergedJSON, err := json.Marshal(existing)
-	if err != nil {
-		log.Error("oauth", "marshal connection data failed", "conn", connectionID, "error", err)
-	} else if uerr := h.Repo.UpdateConnectionData(context.Background(), connectionID, string(mergedJSON)); uerr != nil {
-		log.Error("oauth", "persist connection data failed", "conn", connectionID, "error", uerr)
+	if err := h.persistRefreshedOAuth(ctx, conn, existing); err != nil {
+		return oauthTokenResult{}, err
 	}
 	newPID := projectID
 	if refreshResult.ProjectID != "" {
 		newPID = refreshResult.ProjectID
 	}
 	log.Info("oauth", "token refreshed", "provider", provider, "project", newPID)
-	h.clearOAuthAccountPark(connectionID)
 	closeAntigravityState(connectionID)
 	return oauthTokenResult{token: refreshResult.AccessToken, projectID: newPID}, nil
 }
@@ -313,6 +382,9 @@ func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult,
 		return oauthTokenResult{}, err
 	}
 
+	if !CanRefreshInline(provider, connMap) {
+		return oauthTokenResult{}, fmt.Errorf("%s: cannot refresh a referenced grant as inline", provider)
+	}
 	oauthData := providers.ParseOAuthConnection(connMap)
 	if oauthData == nil || oauthData.RefreshToken == "" {
 		return oauthTokenResult{}, fmt.Errorf("no refresh token available")
@@ -324,8 +396,21 @@ func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult,
 	if raw, ok := connMap["providerSpecificData"].(map[string]any); ok {
 		forcePSD = raw
 	}
+	client := h.Client
+	if h.Repo != nil {
+		scopedClient, clientErr := h.OAuthClient(context.Background(), conn)
+		if clientErr != nil {
+			return oauthTokenResult{}, clientErr
+		}
+		client = scopedClient
+	}
+	var bearer string
+	if provider == "autoclaw" {
+		bearer = oauthData.AccessToken
+	}
 	result, err := oauth.Refresh(context.Background(), &oauth.Params{
-		Client:               h.Client,
+		AccessToken:          bearer,
+		Client:               client,
 		Provider:             provider,
 		RefreshToken:         oauthData.RefreshToken,
 		Force:                true,
@@ -347,21 +432,17 @@ func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult,
 			existing["projectId"] = result.ProjectID
 		}
 		existing["expiresAt"] = time.Now().Add(time.Duration(result.ExpiresIn) * time.Second).Format(time.RFC3339)
-		mergedJSON, err := json.Marshal(existing)
-		if err != nil {
-			log.Error("oauth", "marshal conn data failed", "conn", connectionID, "error", err)
-		} else if uerr := h.Repo.UpdateConnectionData(context.Background(), connectionID, string(mergedJSON)); uerr != nil {
-			log.Error("oauth", "persist connection data failed", "conn", connectionID, "error", uerr)
+		if err := h.persistRefreshedOAuth(context.Background(), conn, existing); err != nil {
+			return oauthTokenResult{}, err
 		}
 		newPID := oauthData.ProjectID
 		if result.ProjectID != "" {
 			newPID = result.ProjectID
 		}
-		h.clearOAuthAccountPark(connectionID)
 		return oauthTokenResult{token: result.AccessToken, projectID: newPID}, nil
 	}
 	if err != nil {
-		if h.parkRejectedOAuthAccount(connectionID, err) {
+		if h.parkRejectedOAuthAccountSnapshot(context.Background(), conn, err) || providers.IsRefreshGrantDead(err) {
 			return oauthTokenResult{}, fmt.Errorf("OAuth refresh for %s: %w", provider, err)
 		}
 		log.Warn("oauth", "custom refresh failed, trying standard", "provider", provider, "conn", connectionID, "error", err)
@@ -374,13 +455,16 @@ func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult,
 	}
 
 	log.Info("oauth", "force refresh (standard)", "provider", provider)
-	tokenResp, err := providers.RefreshToken(cfg, oauthData.RefreshToken)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	standard := oauth.NewStandardRefresher(cfg.TokenURL, cfg.ClientID, cfg.ClientSecret)
+	tokenResp, err := standard(ctx, &oauth.Params{Client: client, RefreshToken: oauthData.RefreshToken})
 	if err != nil {
-		h.parkRejectedOAuthAccount(connectionID, err)
+		h.parkRejectedOAuthAccountSnapshot(context.Background(), conn, err)
 		return oauthTokenResult{}, fmt.Errorf("OAuth refresh for %s: %w", provider, err)
 	}
 
-	update := tokenResp.BuildConnectionUpdate()
+	update := oauth.BuildConnectionUpdate(tokenResp)
 	var existing map[string]any
 	if err := json.Unmarshal([]byte(rawData), &existing); err != nil {
 		log.Error("oauth", "unmarshal conn data failed", "conn", connectionID, "error", err)
@@ -391,14 +475,9 @@ func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult,
 	for k, v := range update {
 		existing[k] = v
 	}
-	mergedJSON, err := json.Marshal(existing)
-	if err != nil {
-		log.Error("oauth", "marshal conn data failed", "conn", connectionID, "error", err)
-	} else if uerr := h.Repo.UpdateConnectionData(context.Background(), connectionID, string(mergedJSON)); uerr != nil {
-		log.Error("oauth", "persist connection data failed", "conn", connectionID, "error", uerr)
+	if err := h.persistRefreshedOAuth(context.Background(), conn, existing); err != nil {
+		return oauthTokenResult{}, err
 	}
-
-	h.clearOAuthAccountPark(connectionID)
 
 	pid := ""
 	if v, ok := existing["projectId"].(string); ok {
@@ -406,4 +485,36 @@ func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult,
 	}
 	log.Info("oauth", "token refreshed", "provider", provider, "project", pid)
 	return oauthTokenResult{token: tokenResp.AccessToken, projectID: pid}, nil
+}
+
+// CommitOAuthSnapshot clears a park with the rotation, never in a second write to a possibly rebound account.
+func CommitOAuthSnapshot(ctx context.Context, repo *db.Repo, conn *models.ProviderConnection, data map[string]any) error {
+	db.ClearOAuthQuarantine(data)
+	if conn.Provider == "autoclaw" {
+		grant, _ := data["refreshToken"].(string)
+		oauth.SetAutoClawGrant(data, grant)
+	} else {
+		data["testStatus"] = nil
+	}
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("encode refreshed credentials: %w", err)
+	}
+	return repo.UpdateOAuthDataIfUnchanged(context.WithoutCancel(ctx), conn, string(encoded))
+}
+
+func (h *ChatHandler) persistRefreshedOAuth(ctx context.Context, conn *models.ProviderConnection, data map[string]any) error {
+	if UsesOAuthSnapshotCAS(conn.Provider) {
+		return CommitOAuthSnapshot(ctx, h.Repo, conn, data)
+	}
+	encoded, err := json.Marshal(data)
+	if err == nil {
+		err = h.Repo.UpdateConnectionData(context.Background(), conn.ID, string(encoded))
+	}
+	if err != nil {
+		log.Error("oauth", "persist connection data failed", "conn", conn.ID, "error", err)
+	} else {
+		h.clearOAuthAccountPark(conn.ID)
+	}
+	return nil
 }

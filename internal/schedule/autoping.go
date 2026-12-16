@@ -16,10 +16,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"9router/proxy/internal/handlers/chat"
 	"9router/proxy/internal/log"
+	"9router/proxy/internal/providers"
 )
 
 // Ping models and text, ported from upstream QUOTA_AUTOPING_CONFIG
@@ -112,9 +115,15 @@ func PingModel(provider string) string {
 		return CodexPingModel
 	case "commandcode-goat":
 		return CommandCodeGoatPingModel
-	default:
+	case "claude":
 		return ClaudePingModel
 	}
+	// Other quota providers: the first model of the provider's own catalog,
+	// so the default never names a sibling provider's model (AGENTS.md §3).
+	if models := providers.GetProviderModels(provider); len(models) > 0 {
+		return models[0]
+	}
+	return ""
 }
 
 // PingTimeout bounds one ping. A provider that never answers must not hold
@@ -138,23 +147,41 @@ const PingTimeout = 30 * time.Second
 // rest of the grace window. Upstream instead persists the slot key on the
 // connection and re-reads it, which survives a restart. Add the persisted
 // slot key when a restart-during-grace-window ping must not repeat.
-func PingConnection(ctx context.Context, chatH *chat.ChatHandler, provider, connectionID string) error {
+func PingConnection(ctx context.Context, chatH *chat.ChatHandler, provider, connectionID, model string) error {
 	if chatH == nil {
-		return fmt.Errorf("no chat handler")
+		return fmt.Errorf("%w: no chat handler", chat.ErrPingNotSent)
 	}
 	if connectionID == "" {
-		return fmt.Errorf("no connection id")
+		return fmt.Errorf("%w: no connection id", chat.ErrPingNotSent)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, PingTimeout)
 	defer cancel()
 
-	model := PingModel(provider)
+	if model == "" {
+		model = PingModel(provider)
+	}
+	if model == "" {
+		return fmt.Errorf("%w: no ping model for %s", chat.ErrPingNotSent, provider)
+	}
+	if provider == "gemini-web" {
+		return fmt.Errorf("%w: auto-ping cannot guarantee proxy isolation for %s", chat.ErrPingNotSent, provider)
+	}
+	conn, err := chatH.Repo.GetProviderConnectionByID(connectionID)
+	if err != nil {
+		return fmt.Errorf("%w: read ping account: %w", chat.ErrPingNotSent, err)
+	}
+	if conn == nil || conn.Provider != provider || !slices.Contains(chatH.PingModels(conn), model) {
+		return fmt.Errorf("%w: ping account or model unavailable for %s", chat.ErrPingNotSent, provider)
+	}
 	body, err := buildPingBody(provider, model)
 	if err != nil {
-		return fmt.Errorf("build ping body: %w", err)
+		return fmt.Errorf("%w: build ping body: %w", chat.ErrPingNotSent, err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", chat.ErrPingNotSent, err)
+	}
 	return chatH.PingConnection(ctx, provider, model, connectionID, body)
 }
 
@@ -166,35 +193,42 @@ func PingConnection(ctx context.Context, chatH *chat.ChatHandler, provider, conn
 // settings do not use.
 type SettingsReader func() (map[string]any, error)
 
-// ConfigSourceFromSettings reads one provider's auto-ping configuration out of
-// the settings blob.
-//
-// The settings are read on EVERY tick rather than cached, so a schedule saved
-// in the dashboard takes effect on the next tick without a restart — the same
-// property upstream has (quotaAutoPing.js:290 reads settings each tick).
-//
-// A missing or malformed settings blob yields an empty configuration, which
-// makes the scheduler do nothing. That is the right failure direction: an
-// unreadable settings row must not make the scheduler ping accounts whose
-// schedule the operator removed.
-func ConfigSourceFromSettings(read SettingsReader) ConfigSource {
-	return func(provider string) Config {
-		empty := Config{Connections: map[string]bool{}, Schedules: map[string]*Schedule{}}
-		if read == nil {
-			return empty
-		}
+// NewSettingsScheduler reads one snapshot per tick. Both modes and the ping
+// itself must see the same model, even if settings change during a usage read.
+func NewSettingsScheduler(read SettingsReader, chatH *chat.ChatHandler) *Scheduler {
+	var snapshot map[string]Config
+	source := func(provider string) Config { return snapshot[provider] }
+	s := NewScheduler(source, PingFuncFromChat(chatH))
+	s.load = func() ([]string, error) {
 		raw, err := read()
-		if err != nil || raw == nil {
-			return empty
+		if err != nil {
+			return nil, fmt.Errorf("read auto-ping settings: %w", err)
 		}
-		return ParseConfig(raw[SettingsKey(provider)])
+		snapshot = map[string]Config{}
+		var providers []string
+		for key, value := range raw {
+			if provider, ok := strings.CutSuffix(key, "AutoPing"); ok && provider != "" {
+				snapshot[provider] = ParseConfig(value)
+				providers = append(providers, provider)
+			}
+		}
+		return providers, nil
 	}
+	s.fresh = func(provider string) (Config, error) {
+		raw, err := read()
+		if err != nil {
+			return Config{}, fmt.Errorf("re-read auto-ping settings: %w", err)
+		}
+		return ParseConfig(raw[SettingsKey(provider)]), nil
+	}
+	return s
 }
 
 // PingFuncFromChat builds the scheduler's PingFunc from the chat handler.
 func PingFuncFromChat(chatH *chat.ChatHandler) PingFunc {
 	return func(ctx context.Context, provider, connectionID string) error {
-		err := PingConnection(ctx, chatH, provider, connectionID)
+		model, _ := ctx.Value(pingModelKey{}).(string)
+		err := PingConnection(ctx, chatH, provider, connectionID, model)
 		if err != nil {
 			LogPingFailure(provider, connectionID, err)
 		}

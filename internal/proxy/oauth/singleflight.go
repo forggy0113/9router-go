@@ -1,8 +1,12 @@
 package oauth
 
 import (
+	"errors"
 	"sync"
 )
+
+// ErrRefreshCallerInvalid marks a caller-only preflight failure, never an attempted exchange.
+var ErrRefreshCallerInvalid = errors.New("refresh caller no longer eligible")
 
 // Single-flight refresh coordination.
 //
@@ -21,9 +25,10 @@ import (
 // The slot is per connection, not global: refreshing account A never blocks
 // account B.
 type refreshFlightCall struct {
-	done  chan struct{}
-	token string
-	err   error
+	done    chan struct{} // send hands off leadership; close publishes the shared result
+	waiters int           // protected by flightMu
+	token   string
+	err     error
 }
 
 type RefreshSlot struct {
@@ -93,8 +98,9 @@ type RefreshOutcome struct {
 // the fresh token on success, or the winner's error (each caller keeps its own
 // credential on failure).
 //
-// refreshFn performs the exchange and persists the result. It runs at most
-// once per generation.
+// refreshFn performs the exchange and persists the result. A leader that
+// rejects its own preflight with ErrRefreshCallerInvalid leaves the single
+// exchange to one waiter. All other results are shared, including errors.
 func RunRefresh(connectionID string, needsFn func() (bool, error), refreshFn func() (string, error)) RefreshOutcome {
 	if connectionID == "" {
 		needs, err := needsFn()
@@ -107,28 +113,36 @@ func RunRefresh(connectionID string, needsFn func() (bool, error), refreshFn fun
 
 	slot := SlotFor(connectionID)
 	slot.flightMu.Lock()
-	if call := slot.inflight; call != nil {
+	call := slot.inflight
+	if call == nil {
+		call = &refreshFlightCall{done: make(chan struct{}, 1)}
+		slot.inflight = call
 		slot.flightMu.Unlock()
-		<-call.done
-		return RefreshOutcome{Token: call.token, Err: call.err}
+	} else {
+		call.waiters++
+		slot.flightMu.Unlock()
+		if _, takeOver := <-call.done; !takeOver {
+			return RefreshOutcome{Token: call.token, Err: call.err}
+		}
 	}
-	call := &refreshFlightCall{done: make(chan struct{})}
-	slot.inflight = call
-	slot.flightMu.Unlock()
 
 	slot.Mu.Lock()
+	defer slot.Mu.Unlock()
 	var out RefreshOutcome
 	defer func() {
+		slot.flightMu.Lock()
+		defer slot.flightMu.Unlock()
+		if errors.Is(out.Err, ErrRefreshCallerInvalid) && call.waiters > 0 {
+			// Keep this flight intact so even a fast exchange failure reaches every waiter.
+			call.waiters--
+			call.done <- struct{}{}
+			return
+		}
 		call.token = out.Token
 		call.err = out.Err
 		slot.Token = out.Token
 		slot.Err = out.Err
-		slot.flightMu.Lock()
-		if slot.inflight == call {
-			slot.inflight = nil
-		}
-		slot.flightMu.Unlock()
-		slot.Mu.Unlock()
+		slot.inflight = nil
 		close(call.done)
 	}()
 

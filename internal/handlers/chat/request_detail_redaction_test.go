@@ -74,6 +74,32 @@ func TestFailureDetailMasksPastedCredential(t *testing.T) {
 	}
 }
 
+func TestFailureDetailMasksPIIWithoutCredential(t *testing.T) {
+	const address = "billing@acme-corp.com"
+	for _, mode := range []string{"redact", "warn", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			piiEnvs(t, true)
+			t.Setenv("PII_RESPONSE_SANITIZATION_MODE", mode)
+			database, cleanup := setupChatTestDB(t)
+			defer cleanup()
+			body := []byte(`{"messages":[{"role":"user","content":"mail ` + address + `"}]}`)
+			NewChatHandler(db.NewRepo(database)).LogFailure(context.Background(),
+				&UsageLogInfo{Provider: "openai", Model: "gpt-test", APIKey: "sk-mock-key-1234"}, nil,
+				&upstreamError{StatusCode: http.StatusBadGateway, Body: []byte(`{"error":{"message":"boom"}}`)},
+				42, body, nil,
+			)
+			var data string
+			if err := database.QueryRow(`SELECT data FROM requestDetails WHERE status = 'error'`).Scan(&data); err != nil {
+				t.Fatalf("read detail: %v", err)
+			}
+			redact := mode == "redact"
+			if strings.Contains(data, address) == redact || strings.Contains(data, "[EMAIL_REDACTED]") != redact {
+				t.Error("stored failure message did not respect the configured PII mode")
+			}
+		})
+	}
+}
+
 func TestSuccessDetailSkippedUnderErrorsOnly(t *testing.T) {
 	database, cleanup := setupChatTestDB(t)
 	defer cleanup()
@@ -158,6 +184,17 @@ func TestRedactStoredSecretsMasksCredentialShapes(t *testing.T) {
 			name: "labelled secret as a top-level value",
 			payload: map[string]any{
 				"client_secret": "s3cr3t-" + "value-1234567890abcdef",
+			},
+		},
+		{
+			name:    "an unmasked apiKey is not gateway metadata",
+			payload: map[string]any{"apiKey": pastedKey},
+		},
+		{
+			name: "nested apiKey beside the masked gateway key",
+			payload: map[string]any{
+				"apiKey":  maskAPIKey("sk-mock-key-1234"),
+				"request": map[string]any{"apiKey": pastedKey},
 			},
 		},
 		{

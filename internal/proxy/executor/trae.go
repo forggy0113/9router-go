@@ -356,7 +356,7 @@ func traeCreateSession(ctx context.Context, client *http.Client, baseURL string,
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := client.Do(req)
+	resp, err := proxy.DoHTTP(client, req)
 	if err != nil {
 		return "", "", &proxy.UpstreamError{StatusCode: http.StatusBadGateway, Body: traeJSONError(err.Error())}
 	}
@@ -386,14 +386,14 @@ func traeCreateSession(ctx context.Context, client *http.Client, baseURL string,
 // {"_raw": ...} (mirroring the reference implementation).
 func traeStreamUpstream(ctx context.Context, client *http.Client, baseURL string, headers map[string]string, sessionID, messageID string, onEvent func(string, jsontext.Value) (bool, error)) error {
 	u := fmt.Sprintf("%s/chat_sessions/%s/events?reply_to_message_id=%s", baseURL, url.PathEscape(sessionID), url.QueryEscape(messageID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(proxy.NonModelCall(ctx), http.MethodGet, u, nil)
 	if err != nil {
 		return err
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := client.Do(req)
+	resp, err := proxy.DoHTTP(client, req)
 	if err != nil {
 		return err
 	}

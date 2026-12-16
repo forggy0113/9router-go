@@ -3,6 +3,7 @@ package chat
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"regexp"
 
 	json "encoding/json/v2"
@@ -38,57 +39,46 @@ func redactStoredSecrets(payload map[string]any) map[string]any {
 	if len(payload) == 0 {
 		return payload
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
+	raw := marshalForSecretGate(payload)
+	if raw == nil {
 		return payload
 	}
-	// Compaction runs first: a payload with no secret-detector literal can
-	// still hold an oversized inline image, and the reference has to replace it
-	// before the per-message truncation cuts it to a corrupt fragment. It is
-	// cheap — length first, anchored match only for strings already over the
-	// limit — and the fast path below then applies to the compacted payload.
-	compacted := redactStoredPIIFields(compactOversizedImages(payload))
-	if !guardrails.HasSecretShape(marshalForSecretGate(payload)) {
-		if m, ok := compacted.(map[string]any); ok {
-			return m
+	var detail any = payload
+	secrets, pii := guardrails.HasSecretShape(raw), guardrails.StoredPIIRedactionEnabled()
+	// The PII walker needs decoded JSON too: failure messages are []loggedMessage.
+	if secrets || pii {
+		var generic map[string]any
+		if err := json.Unmarshal(raw, &generic); err != nil {
+			return payload
 		}
-		return payload
+		// Reuse the gate bytes, restoring the omitted field before the walk.
+		if key, ok := payload["apiKey"].(string); ok {
+			generic["apiKey"] = key
+		}
+		detail = generic
 	}
-	var generic map[string]any
-	if err := json.Unmarshal(raw, &generic); err != nil {
-		return payload
+	if secrets {
+		detail, _ = storedSecretEngine.ScanJSON(detail)
 	}
-	mutated, _ := storedSecretEngine.ScanJSON(generic)
-	compacted = redactStoredPIIFields(compactOversizedImages(mutated))
-	masked, ok := compacted.(map[string]any)
+	detail = compactOversizedImages(detail)
+	if pii {
+		detail = redactStoredPIIFields(detail)
+	}
+	masked, ok := detail.(map[string]any)
 	if !ok {
 		return payload
 	}
 	return masked
 }
 
-// marshalForSecretGate renders the payload for the secret-shape gate with its
-// already-masked apiKey field removed. MaskAPIKey keeps a stored key's first 8
-// runes, so the row's own `sk-…` masked key carries a gate literal and fires
-// the gate on every logged request that has any connection key — the walk then
-// runs over a payload that holds no credential to find nothing. The masked key
-// cannot hold an unmasked secret, so the gate runs without it; the walk below
-// still receives the full payload bytes and still masks a real pasted key.
+// Both the field name and the retained sk- prefix trip the gate. Exclude
+// only the gateway's masked top-level key, never a nested credential.
 func marshalForSecretGate(payload map[string]any) []byte {
-	key, ok := payload["apiKey"].(string)
-	if !ok || key == "" {
-		out, err := json.Marshal(payload)
-		if err != nil {
-			return nil
-		}
-		return out
+	if key, ok := payload["apiKey"].(string); ok && key == maskAPIKey(key) {
+		payload = maps.Clone(payload)
+		delete(payload, "apiKey")
 	}
-	clone := make(map[string]any, len(payload))
-	for k, v := range payload {
-		clone[k] = v
-	}
-	delete(clone, "apiKey")
-	out, err := json.Marshal(clone)
+	out, err := json.Marshal(payload)
 	if err != nil {
 		return nil
 	}
@@ -121,22 +111,12 @@ var dataImageURL = regexp.MustCompile(`^data:(image/[-\w.+/]+);base64,([\s\S]*)$
 // runs after the mask, so a credential is still masked before anything is
 // dropped.
 func compactOversizedImages(v any) any {
-	switch t := v.(type) {
-	case string:
-		return collapseOversizedDataURLForLog(t)
-	case map[string]any:
-		for k, val := range t {
-			t[k] = compactOversizedImages(val)
-		}
-		return t
-	case []any:
-		for i, val := range t {
-			t[i] = compactOversizedImages(val)
-		}
-		return t
-	default:
-		return v
-	}
+	out, _ := guardrails.RewriteStoredStrings(v, func(s string) (any, bool) {
+		next := collapseOversizedDataURLForLog(s)
+		_, compacted := next.(map[string]any)
+		return next, compacted
+	})
+	return out
 }
 
 func collapseOversizedDataURLForLog(s string) any {

@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -156,7 +157,7 @@ func TestRefreshBackgroundConnection_SkipsAlreadyRefreshedRow(t *testing.T) {
 		Provider:     prov,
 		RefreshToken: "stale-rt",
 		AccessToken:  "stale-at",
-	})
+	}, unexpectedBackgroundClient(t))
 
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("refresher called %d times on already-fresh row, want 0", got)
@@ -223,7 +224,7 @@ func TestRefreshBackgroundConnection_SerializesWithRefreshLock(t *testing.T) {
 			Provider:     prov,
 			RefreshToken: "initial-rt",
 			AccessToken:  "initial-at",
-		})
+		}, unexpectedBackgroundClient(t))
 	}()
 
 	// Keep the lock held long enough for an unlocked caller to enter Refresh.
@@ -244,5 +245,93 @@ func TestRefreshBackgroundConnection_SerializesWithRefreshLock(t *testing.T) {
 	}
 	if !strings.Contains(conn.Data, "chat-rt") {
 		t.Fatal("concurrent rotated refresh token was not preserved")
+	}
+}
+
+func unexpectedBackgroundClient(t *testing.T) BackgroundClient {
+	return func(context.Context, *models.ProviderConnection) (*http.Client, error) {
+		t.Error("unexpected client resolution")
+		return nil, errors.New("unexpected resolution")
+	}
+}
+
+func TestBackgroundRefreshSnapshot(t *testing.T) {
+	for _, mode := range []string{"reconnect-success", "reconnect-dead", "rotate", "referenced", "malformed", "proxy-error"} {
+		t.Run(mode, func(t *testing.T) {
+			ResetRefreshCache()
+			t.Cleanup(ResetRefreshCache)
+			repo := setupBackgroundRepo(t)
+			ctx := t.Context()
+			provider := "autoclaw"
+			extra := ""
+			switch mode {
+			case "referenced":
+				provider, extra = "agy-acp", `,"sourceConnection":"source"`
+			case "malformed":
+				provider, extra = "agy-acp", `,"providerSpecificData":{"sourceConnection":null}`
+			}
+			data := `{"accessToken":"old","refreshToken":"initial","apiKey":"initial|device|app|suffix","expiresAt":"2000-01-01T00:00:00Z","oauthFailureCount":3,"testStatus":"error"` + extra + `}`
+			if err := repo.CreateProviderConnectionFull(ctx, mode, provider, "oauth", mode, nil, data); err != nil {
+				t.Fatal(err)
+			}
+			row, err := repo.GetProviderConnectionByID(mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			skip := provider == "agy-acp" || mode == "proxy-error"
+			if provider == "agy-acp" && len(SelectConnectionsNeedingRefresh([]*models.ProviderConnection{row}, time.Now())) != 0 {
+				t.Error("selected non-inline grant")
+			}
+			prev := Get(provider)
+			t.Cleanup(func() { Register(provider, prev) })
+			scoped := &http.Client{}
+			calls := 0
+			Register(provider, func(ctx context.Context, p *Params) (*TokenResult, error) {
+				calls++
+				if p.Client != scoped {
+					t.Error("wrong client")
+				}
+				if strings.HasPrefix(mode, "reconnect") {
+					if err := repo.UpdateConnectionData(ctx, mode, `{"accessToken":"reconnected","refreshToken":"new-grant"}`); err != nil {
+						t.Error(err)
+					}
+				}
+				if mode == "reconnect-dead" {
+					return nil, &providers.OAuthRefreshError{Status: 401, Body: "invalid_grant"}
+				}
+				return &TokenResult{AccessToken: "rotated", RefreshToken: "Bearer next", ExpiresIn: 3600}, nil
+			})
+			refreshBackgroundConnection(ctx, repo, ConnectionNeedingRefresh{ID: mode, Provider: provider}, func(_ context.Context, current *models.ProviderConnection) (*http.Client, error) {
+				if current.Data != row.Data || provider == "agy-acp" {
+					t.Error("wrong resolver snapshot")
+				}
+				if mode == "proxy-error" {
+					return nil, errors.New("proxy unavailable")
+				}
+				return scoped, nil
+			})
+			row, err = repo.GetProviderConnectionByID(mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal([]byte(row.Data), &got); err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case skip:
+				if calls != 0 || got["accessToken"] != "old" {
+					t.Fatal("unsafe refresh attempted")
+				}
+			case mode == "rotate":
+				if got["refreshToken"] != "next" || got["apiKey"] != "next|device|app|suffix" || got["oauthFailureCount"] != float64(0) || got["testStatus"] != "error" {
+					t.Fatal("grant or quarantine inconsistent")
+				}
+			default:
+				if calls != 1 || got["accessToken"] != "reconnected" || got["testStatus"] != nil || got["oauthLockedUntil"] != nil {
+					t.Fatal("background refresh changed reconnected row")
+				}
+			}
+		})
 	}
 }

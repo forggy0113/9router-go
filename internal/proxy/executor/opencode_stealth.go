@@ -409,7 +409,7 @@ func (s *opencodeStealthClient) forward(ctx context.Context, targetURL string, h
 	}
 	fReq.Header[fhttp.HeaderOrderKey] = opencodeHeaderOrder
 
-	resp, err := s.client.Do(fReq)
+	resp, err := stealthDo(s.client, fReq)
 	if err != nil {
 		return nil, err
 	}

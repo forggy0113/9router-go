@@ -13,7 +13,6 @@ import (
 	"9router/proxy/internal/config"
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlerutil"
-	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/oauth"
 )
@@ -262,110 +261,123 @@ func evaluateAutoClawCheckinClaim(body map[string]any, status int) (autoclawchec
 	}
 }
 
-// refreshAutoClawCheckinToken spends one guarded refresh for the account and
-// returns the new access token, or "" when there was nothing to refresh with
-// or the grant is dead. The rotated pair is persisted the way the chat
-// executor persists it — apiKey triple, refreshToken and accessToken in one
-// write — so the refresh token the executor spends next is the token this
-// refresh just rotated to. persistUsageTokens alone would rotate only the
-// loose fields and leave the executor spending the revoked refresh token.
+// refreshAutoClawCheckinToken spends one guarded refresh for the account under
+// the per-connection refresh lock and returns the new access token, or "" when
+// there was nothing to refresh with or the grant is dead. persistUsageTokens
+// commits accessToken, expiresAt, and the synced refreshToken/apiKey pipe
+// credential atomically via snapshot CAS.
 func (h *DashboardHandler) refreshAutoClawCheckinToken(ctx context.Context, a autoclawcheckin.Account) (string, error) {
 	if h.Repo == nil || a.ID == "" {
 		return "", nil
 	}
-	conn, err := h.Repo.GetProviderConnectionByID(a.ID)
-	if err != nil || conn == nil {
-		return "", err
-	}
-	if db.ConnectionRequiresReauth(conn.Data) {
-		// The shared refresh path parks a dead grant instead of re-spending
-		// its single-use token every tick; the loop keeps the stored token
-		// and the card read fails the same way, without burning refreshes.
-		return "", nil
-	}
-	acc := autoclawcheckin.AccountFromConnection(conn.Provider, conn)
-	if acc.DeviceID != "" {
-		a.DeviceID = acc.DeviceID
-	}
-	if acc.AppKey != "" {
-		a.AppKey = acc.AppKey
-	}
-	var raw map[string]any
-	if conn.Data != "" {
-		if err := json.Unmarshal([]byte(conn.Data), &raw); err != nil {
-			return "", fmt.Errorf("autoclawcheckin: decode connection: %w", err)
+	var freshToken string
+	err := oauth.WithRefreshLock(a.ID, func() error {
+		conn, err := h.Repo.GetProviderConnectionByID(a.ID)
+		if err != nil || conn == nil {
+			return err
 		}
-	}
-	creds := usageCredentials{raw: raw, provider: conn.Provider}
-	creds = h.adoptStoredUsageCredentials(ctx, conn, creds)
-	if creds.refreshTokenFor() == "" {
-		// Older rows may carry the pair only inside apiKey.
-		if rt, _, _ := autoclawSplitCredential(stringField(raw, "apiKey")); rt != "" {
-			creds.adoptedRefreshToken = rt
+		if conn.Provider != "autoclaw" || conn.IsActive != 1 || db.ConnectionRequiresReauth(conn.Data) {
+			// The shared refresh path parks a dead grant instead of re-spending
+			// its single-use token every tick; the loop keeps the stored token
+			// and the card read fails the same way, without burning refreshes.
+			return nil
 		}
-	}
-	psd := oauth.StringMap(mapFromAny(raw["providerSpecificData"]))
-	if psd == nil {
-		psd = map[string]string{}
-	}
-	// The stored blob keys the device id as "deviceId"; the refresher reads
-	// "device_id" first. Bridge it (and the apiKey triple's copy) so a
-	// check-in refresh never spends an empty device_id.
-	if strings.TrimSpace(psd["device_id"]) == "" {
-		if d := strings.TrimSpace(psd["deviceId"]); d != "" {
-			psd["device_id"] = d
-		} else if a.DeviceID != "" {
-			psd["device_id"] = a.DeviceID
+		acc := autoclawcheckin.AccountFromConnection(conn.Provider, conn)
+		if acc.DeviceID != "" {
+			a.DeviceID = acc.DeviceID
 		}
-	}
-	result, err := oauth.Refresh(ctx, &oauth.Params{
-		Client:               &http.Client{Timeout: usageHTTPTimeout},
-		Provider:             providers.ResolveAlias(conn.Provider),
-		RefreshToken:         creds.refreshTokenFor(),
-		AccessToken:          creds.accessToken(),
-		ProviderSpecificData: psd,
-		Force:                true,
+		if acc.AppKey != "" {
+			a.AppKey = acc.AppKey
+		}
+		var raw map[string]any
+		if conn.Data != "" {
+			if err := json.Unmarshal([]byte(conn.Data), &raw); err != nil {
+				return fmt.Errorf("autoclawcheckin: decode connection: %w", err)
+			}
+		}
+		creds := usageCredentials{raw: raw, provider: conn.Provider}
+		if storedAccess := creds.accessToken(); storedAccess != "" && storedAccess != a.Token {
+			if expiresAt, _ := raw["expiresAt"].(string); strings.TrimSpace(expiresAt) != "" && !creds.needsRefresh() {
+				// Another caller already rotated this connection while we waited for the lock.
+				freshToken = storedAccess
+				return nil
+			}
+		}
+		if creds.refreshTokenFor() == "" {
+			// Older rows may carry the pair only inside apiKey.
+			if rt, _, _ := autoclawSplitCredential(stringField(raw, "apiKey")); rt != "" {
+				creds.adoptedRefreshToken = rt
+			}
+		}
+		psd := oauth.StringMap(mapFromAny(raw["providerSpecificData"]))
+		if psd == nil {
+			psd = map[string]string{}
+		}
+		// The stored blob keys the device id as "deviceId"; the refresher reads
+		// "device_id" first. Bridge it (and the apiKey triple's copy) so a
+		// check-in refresh never spends an empty device_id.
+		if strings.TrimSpace(psd["device_id"]) == "" {
+			if d := strings.TrimSpace(psd["deviceId"]); d != "" {
+				psd["device_id"] = d
+			} else if a.DeviceID != "" {
+				psd["device_id"] = a.DeviceID
+			}
+		}
+		client := &http.Client{Timeout: usageHTTPTimeout}
+		if h.ChatH != nil {
+			scoped, clientErr := h.ChatH.OAuthClient(ctx, conn)
+			if clientErr != nil {
+				return fmt.Errorf("autoclawcheckin: resolve proxy client: %w", clientErr)
+			}
+			client = scoped
+		} else if h.autoclawNeedsProxy(raw, conn.Provider) {
+			return fmt.Errorf("autoclawcheckin: proxy required for connection %q", conn.ID)
+		}
+		result, err := oauth.Refresh(ctx, &oauth.Params{
+			Client:               client,
+			Provider:             providers.ResolveAlias(conn.Provider),
+			RefreshToken:         creds.refreshTokenFor(),
+			AccessToken:          creds.accessToken(),
+			ProviderSpecificData: psd,
+			Force:                true,
+		})
+		if err != nil {
+			h.markDeadGrant(conn, err)
+			return fmt.Errorf("autoclawcheckin: refresh: %w", err)
+		}
+		if result == nil || result.AccessToken == "" {
+			return nil
+		}
+		if err := h.persistUsageTokens(ctx, conn, raw, result); err != nil {
+			return err
+		}
+		freshToken = result.AccessToken
+		return nil
 	})
 	if err != nil {
-		h.markDeadGrant(conn, err)
-		return "", fmt.Errorf("autoclawcheckin: refresh: %w", err)
+		return "", err
 	}
-	if result == nil || result.AccessToken == "" {
-		return "", nil
-	}
-	h.persistAutoClawCheckinTokens(ctx, conn, raw, result, a)
-	return result.AccessToken, nil
+	return freshToken, nil
 }
 
-// persistAutoClawCheckinTokens writes the rotated pair back in the executor's
-// triple format. Device id and app key come from the stored credential (or
-// the client's constant), never from the refresh result.
-func (h *DashboardHandler) persistAutoClawCheckinTokens(ctx context.Context, conn *models.ProviderConnection, raw map[string]any, result *oauth.TokenResult, a autoclawcheckin.Account) {
-	deviceID := a.DeviceID
-	appKey := a.AppKey
-	if _, d, k := autoclawSplitCredential(stringField(raw, "apiKey")); d != "" || k != "" {
-		if deviceID == "" {
-			deviceID = d
-		}
-		if appKey == "" {
-			appKey = k
+func (h *DashboardHandler) autoclawNeedsProxy(raw map[string]any, provider string) bool {
+	for _, fields := range []map[string]any{raw, mapFromAny(raw["providerSpecificData"])} {
+		pool, _ := fields["proxyPoolId"].(string)
+		enabled, _ := fields["connectionProxyEnabled"].(bool)
+		if enabled || pool != "" && pool != "__none__" {
+			return true
 		}
 	}
-	if appKey == "" {
-		appKey = autoclawAppKey
+	settings, err := h.Repo.GetSettings()
+	if err != nil || settings == nil {
+		return true // No resolver and no settings: direct egress is not known to be safe.
 	}
-	bare := strings.TrimPrefix(result.RefreshToken, "Bearer ")
-	if bare != "" {
-		raw["apiKey"] = bare + "|" + deviceID + "|" + appKey
-		raw["refreshToken"] = bare
+	for _, key := range []string{provider, providers.GetProviderAlias(provider), providers.ResolveAlias(provider)} {
+		if pool := settings.ProviderStrategies[key].ProxyPoolID; key != "" && pool != "" && pool != "__none__" {
+			return true
+		}
 	}
-	raw["accessToken"] = result.AccessToken
-	if result.ExpiresIn > 0 {
-		raw["expiresAt"] = time.Now().Add(time.Duration(result.ExpiresIn) * time.Second).UTC().Format(time.RFC3339)
-	}
-	if encoded, err := json.Marshal(raw); err == nil {
-		_ = h.Repo.UpdateConnectionData(ctx, conn.ID, string(encoded))
-	}
+	return false
 }
 
 func stringField(m map[string]any, key string) string {

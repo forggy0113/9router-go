@@ -244,7 +244,7 @@ func usageDoWithClient(ctx context.Context, client *http.Client, method, rawURL 
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", usageUserAgent)
 	}
-	resp, err := client.Do(req)
+	resp, err := doUsageRequest(req, client)
 	if err != nil {
 		return 0, nil, nil, err
 	}

@@ -138,33 +138,10 @@ func RedactStoredPII(v any) (any, bool, []string) {
 	warn := StoredPIIMode() == "warn"
 	var classes []string
 	seen := map[string]bool{}
-	out, changed := redactPIIValue(v, warn, &classes, seen)
+	out, changed := RewriteStoredStrings(v, func(s string) (any, bool) {
+		return redactPIIString(s, warn, &classes, seen)
+	})
 	return out, changed, classes
-}
-
-func redactPIIValue(v any, warn bool, classes *[]string, seen map[string]bool) (any, bool) {
-	switch t := v.(type) {
-	case string:
-		return redactPIIString(t, warn, classes, seen)
-	case map[string]any:
-		changed := false
-		for k, val := range t {
-			next, c := redactPIIValue(val, warn, classes, seen)
-			t[k] = next
-			changed = changed || c
-		}
-		return t, changed
-	case []any:
-		changed := false
-		for i, val := range t {
-			next, c := redactPIIValue(val, warn, classes, seen)
-			t[i] = next
-			changed = changed || c
-		}
-		return t, changed
-	default:
-		return v, false
-	}
 }
 
 func redactPIIString(s string, warn bool, classes *[]string, seen map[string]bool) (string, bool) {

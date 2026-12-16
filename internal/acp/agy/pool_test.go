@@ -46,7 +46,7 @@ func TestStreamPromptCancelledWhileEmittingResult(t *testing.T) {
 	writer := &cancelResultWriter{}
 	client := acp.NewPipeClient(writer, io.NopCloser(strings.NewReader("")), io.NopCloser(strings.NewReader("")))
 	writer.client = client
-	err := streamPromptOnce(ctx, client, "s-1", []PromptBlock{{Type: "text", Text: "hi"}}, nil,
+	err := (&TurnOptions{}).streamPromptOnce(ctx, client, "s-1", []PromptBlock{{Type: "text", Text: "hi"}}, nil,
 		func(ev TurnEvent) {
 			if ev.Kind == UpdateText {
 				cancel()

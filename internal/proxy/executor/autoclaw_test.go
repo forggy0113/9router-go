@@ -648,8 +648,8 @@ func TestAutoclawPersistsRotatedRefreshToken(t *testing.T) {
 		APIKey:       "rt-rotation-unique|device-9|app-key-1",
 		Body:         []byte(`{"model":"zai_auto","stream":false}`),
 		ConnectionID: "autoclaw-conn-1",
-		PersistCredentials: func(_ context.Context, id, access, refresh string) error {
-			persistedID, persistedAccess, persistedRefresh = id, access, refresh
+		PersistCredentials: func(_ context.Context, id string, res *oauth.TokenResult) error {
+			persistedID, persistedAccess, persistedRefresh = id, res.AccessToken, res.RefreshToken
 			return nil
 		},
 	}

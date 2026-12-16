@@ -89,6 +89,13 @@ const usageEndpoints = {
       { signal },
     )
   },
+  getAutoPingEditor: (connectionId: string) =>
+    request<{
+      models: string[]
+      windows: string[]
+      defaultModel: string
+      defaultWindow?: string
+    }>(`/api/usage/${encodeURIComponent(connectionId)}/auto-ping`),
   // Codex reset credits. The list is fetched when the user opens the chooser
   // rather than with the quota poll, so the button stays cheap until it is used.
   listCodexResetCredits: (connectionId: string) =>

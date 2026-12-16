@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
+	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/headerquota"
 	"9router/proxy/internal/log"
@@ -18,6 +20,7 @@ import (
 	"9router/proxy/internal/observ"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/executor"
+	"9router/proxy/internal/proxy/oauth"
 	"9router/proxy/internal/thinking"
 	"9router/proxy/internal/tracing"
 	"9router/proxy/internal/translator"
@@ -97,6 +100,25 @@ func resolveExecutor(
 	return nil
 }
 
+// The turn already chose its endpoint, proxy and device. Only a token rotation
+// may be adopted after waiting for the refresh slot, never a reconfiguration.
+func autoclawOperationalConfigEqual(snapshot string, latest map[string]any) bool {
+	var before map[string]any
+	if err := json.Unmarshal([]byte(snapshot), &before); err != nil || before == nil {
+		return false
+	}
+	for _, key := range []string{"baseUrl", "proxyPoolId", "connectionProxyEnabled", "connectionProxyUrl", "proxyConfig", "deviceId", "device_id", "appKey", "app_key", "email", "accountId", "userId", "providerSpecificData"} {
+		if !reflect.DeepEqual(before[key], latest[key]) {
+			return false
+		}
+	}
+	beforeKey, _ := before["apiKey"].(string)
+	afterKey, _ := latest["apiKey"].(string)
+	_, beforeSuffix, beforePipe := strings.Cut(beforeKey, "|")
+	_, afterSuffix, afterPipe := strings.Cut(afterKey, "|")
+	return beforePipe == afterPipe && beforeSuffix == afterSuffix
+}
+
 func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	ctx, w := f.Ctx, f.W
 	provider, model := f.Provider, f.Model
@@ -130,6 +152,143 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	ctx = translator.WithUsageCapture(ctx)
 	ctx = headerquota.WithConnectionID(ctx, connectionID)
 
+	ping, _ := f.W.(*pingResponseWriter)
+	if ping != nil && ping.dispatched {
+		return fmt.Errorf("%w: auto-ping already dispatched", ErrPingNotSent)
+	}
+	// AutoClaw's executor needs the pipe credential, not the bearer returned by
+	// the refresh slot. Rebuild both its endpoint and client from the winning row.
+	var persistAutoClaw func(context.Context, string, *oauth.TokenResult) error
+	var rotateAutoClaw func(context.Context, bool, string, string) (string, error)
+	if provider == "autoclaw" && !customJSON && connectionID != "" && h.Repo != nil {
+		if ping != nil {
+			if _, _, err := h.RefreshOAuthForClient(ctx, h.Client, connectionID, connData.AccessToken); err != nil {
+				return err
+			}
+		}
+		row, fresh, err := h.getBestConnectionWithContext(ctx, provider, connectionID, nil, model)
+		if err != nil {
+			return err
+		}
+		grant, _, pipe := strings.Cut(fresh.APIKey, "|")
+		probe, ok := probeOAuthConnection(row.Data)
+		if !ok || row.ID != connectionID || row.Provider != provider || fresh.AuthType != authType || isCustomJSONConn(fresh) ||
+			ping != nil && (!pipe || grant == "" || grant != probe.RefreshToken) {
+			return fmt.Errorf("%w: AutoClaw credential unavailable", ErrPingNotSent)
+		}
+		if probe.RefreshToken != "" && pipe && grant != probe.RefreshToken {
+			fresh.APIKey = probe.RefreshToken + strings.TrimPrefix(fresh.APIKey, grant)
+		}
+		connData = fresh
+		snapshot := *row
+		initialRefresh := probe.RefreshToken
+		if initialRefresh == "" {
+			initialRefresh = grant
+		}
+		persistAutoClaw = func(ctx context.Context, _ string, result *oauth.TokenResult) error {
+			if result == nil {
+				return nil
+			}
+			var data map[string]any
+			if err := json.Unmarshal([]byte(snapshot.Data), &data); err != nil {
+				return fmt.Errorf("decode AutoClaw credentials: %w", err)
+			}
+			data["accessToken"] = result.AccessToken
+			if result.ExpiresIn > 0 {
+				data["expiresIn"] = result.ExpiresIn
+				data["expiresAt"] = time.Now().Add(time.Duration(result.ExpiresIn) * time.Second).UTC().Format(time.RFC3339)
+			}
+			db.ClearOAuthQuarantine(data)
+			oauth.SetAutoClawGrant(data, result.RefreshToken)
+			encoded, err := json.Marshal(data)
+			if err != nil {
+				return fmt.Errorf("encode AutoClaw credentials: %w", err)
+			}
+			next := string(encoded)
+			if err := h.Repo.UpdateOAuthDataIfUnchanged(context.WithoutCancel(ctx), &snapshot, next); err != nil {
+				return err
+			}
+			// The 401 retry compares against our write, never against a later reconnect.
+			snapshot.Data = next
+			return nil
+		}
+		rotateAutoClaw = func(rctx context.Context, force bool, deviceID, baseURL string) (string, error) {
+			var accessToken string
+			err := oauth.WithRefreshLock(connectionID, func() error {
+				latest, readErr := h.Repo.GetProviderConnectionByID(connectionID)
+				if readErr != nil {
+					return readErr
+				}
+				if latest == nil || latest.Provider != provider || latest.AuthType != authType || latest.IsActive != 1 {
+					return fmt.Errorf("%w: AutoClaw credential unavailable", ErrPingNotSent)
+				}
+				if db.ConnectionRequiresReauth(latest.Data) {
+					return fmt.Errorf("%s: connection %q requires reauthorization", provider, connectionID)
+				}
+				var latestMap map[string]any
+				if err := json.Unmarshal([]byte(latest.Data), &latestMap); err != nil {
+					return fmt.Errorf("decode AutoClaw credentials: %w", err)
+				}
+				oauthData := providers.ParseOAuthConnection(latestMap)
+				if oauthData == nil {
+					return fmt.Errorf("%w: AutoClaw credential unavailable", ErrPingNotSent)
+				}
+				latestGrant := oauthData.RefreshToken
+				if latestGrant == "" {
+					if rawKey, _ := latestMap["apiKey"].(string); rawKey != "" {
+						latestGrant, _, _ = strings.Cut(rawKey, "|")
+					}
+				}
+				if latest.Data != snapshot.Data {
+					rotated := oauthData.AccessToken != "" && oauthData.AccessToken != probe.AccessToken &&
+						(latestGrant != initialRefresh || oauthData.ExpiresAt != "" && oauthData.ExpiresAt != probe.ExpiresAt)
+					if force || ping != nil || latest.IsActive != snapshot.IsActive || !rotated || latestGrant == "" ||
+						oauthData.IsExpired() || !autoclawOperationalConfigEqual(snapshot.Data, latestMap) {
+						return fmt.Errorf("connection %s changed during OAuth refresh", connectionID)
+					}
+					snapshot = *latest
+					accessToken = oauthData.AccessToken
+					return nil
+				}
+				if latestGrant == "" {
+					return fmt.Errorf("autoclaw: missing refresh token: sign in with OAuth first")
+				}
+				refreshClient, err := h.OAuthClient(rctx, latest)
+				if err != nil {
+					return err
+				}
+				psd := map[string]string{"device_id": deviceID, "base_url": baseURL}
+				bearer := ""
+				if force {
+					bearer = oauthData.AccessToken
+				}
+				result, rErr := oauth.Refresh(rctx, &oauth.Params{
+					Client:               refreshClient,
+					Provider:             "autoclaw",
+					RefreshToken:         latestGrant,
+					AccessToken:          bearer,
+					Force:                force,
+					ProviderSpecificData: psd,
+				})
+				if rErr != nil {
+					h.parkRejectedOAuthAccountSnapshot(context.WithoutCancel(rctx), latest, rErr)
+					return rErr
+				}
+				if result == nil || result.AccessToken == "" {
+					return fmt.Errorf("autoclaw: refresher returned no token")
+				}
+				nextGrant := strings.TrimPrefix(result.RefreshToken, "Bearer ")
+				if nextGrant != "" && nextGrant != latestGrant || result.ExpiresIn > 0 || result.AccessToken != oauthData.AccessToken {
+					if pErr := persistAutoClaw(rctx, connectionID, result); pErr != nil {
+						return fmt.Errorf("autoclaw: persist rotated credentials: %w", pErr)
+					}
+				}
+				accessToken = result.AccessToken
+				return nil
+			})
+			return accessToken, err
+		}
+	}
 	providerCfg, err := h.getProviderConfigCtx(ctx, provider, connData)
 	if err != nil {
 		return fmt.Errorf("get config for %s/%s: %w", provider, model, err)
@@ -189,7 +348,24 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		}
 	}
 
-	if connectionID != "" && !customJSON {
+	var httpClient *http.Client
+	// agy-acp resolves and refreshes its actual account at the executor boundary.
+	genericOAuth := !customJSON && provider != "agy-acp" && provider != "autoclaw"
+	if ping != nil {
+		httpClient, err = h.PingClient(connData)
+		if err != nil {
+			return err
+		}
+		if err := checkPingSubprocessEgress(provider, connData); err != nil {
+			return err
+		}
+		if genericOAuth {
+			apiKey, _, err = h.RefreshOAuthForClient(ctx, httpClient, connectionID, apiKey)
+			if err != nil {
+				return err
+			}
+		}
+	} else if connectionID != "" && genericOAuth {
 		rekey, _, err := h.refreshOAuthTokenIfExpired(connectionID, apiKey)
 		if err == nil {
 			apiKey = rekey
@@ -655,7 +831,10 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// A connection bound to a pool that cannot serve traffic must fail before
 	// anything is sent: the first request is the one that would otherwise
 	// escape from the real IP while the error only shows on the next attempt.
-	httpClient, clientErr := h.getClientForConnection(connData)
+	var clientErr error
+	if ping == nil {
+		httpClient, clientErr = h.getClientForConnection(connData)
+	}
 	if clientErr != nil {
 		// Marshalled, not concatenated: the pool name is user-supplied and a
 		// quote in it produced a body that no longer parsed as JSON, so both
@@ -822,6 +1001,12 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		}
 	}
 
+	if ping != nil {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(ErrPingNotSent, err)
+		}
+		ping.dispatched = true
+	}
 	if exec := resolveExecutor(provider, wireModel, providerCfg, claudeNative, upstreamClaude, connData); exec != nil {
 		execReq := &executor.Request{
 			Ctx:          ctx,
@@ -852,15 +1037,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 			WebFetch:       h.WebFetch,
 		}
 		if provider == "agy-acp" {
-			acpData := map[string]any{}
-			if connData != nil {
-				if raw, jerr := json.Marshal(connData); jerr == nil {
-					_ = json.Unmarshal(raw, &acpData)
-				}
-			}
-			execReq.ACPCredentials = func(ctx context.Context, _ map[string]any, cid string) (string, string, time.Time, error) {
-				return h.resolveACPCredentials(ctx, acpData, cid)
-			}
+			execReq.ACPCredentials = h.acpTurnCredentials
 		}
 		// client_id cloaking: hand the connection's providerSpecificData
 		// (fingerprintId) to executors that mimic an official client.
@@ -872,9 +1049,8 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		if h.Repo != nil {
 			execReq.Leases = h.Repo
 		}
-		if provider == "autoclaw" && h.Repo != nil {
-			execReq.PersistCredentials = h.persistAutoclawCredentials
-		}
+		execReq.PersistCredentials = persistAutoClaw
+		execReq.RotateAutoClaw = rotateAutoClaw
 		fwdErr = exec(w, execReq)
 		execReq.Release()
 	} else if providerCfg.IsGeminiNative() {
@@ -897,7 +1073,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// excluded from the reactive refresh as well. credentialRejected widens the
 	// trigger from a bare 401 to a 403 whose body names the token, which is how
 	// Kiro reports an expired access token.
-	if errors.As(fwdErr, &ue) && credentialRejected(ue) && connectionID != "" && !customJSON && !connectionParkedForReauth(h, connectionID) {
+	if ping == nil && errors.As(fwdErr, &ue) && credentialRejected(ue) && connectionID != "" && genericOAuth && !connectionParkedForReauth(h, connectionID) {
 		refreshedKey, _, rErr := h.forceRefreshOAuthToken(connectionID)
 		if rErr == nil && refreshedKey != "" && refreshedKey != apiKey {
 			log.Info("fallback", "reactive 401 token refresh success, retrying request", "conn", connectionID)
@@ -928,17 +1104,6 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 					StartTime:      start,
 					TTFT:           &metrics.TTFT,
 					ProxyURL:       subprocessProxyURL(connData),
-				}
-				if provider == "agy-acp" {
-					acpData := map[string]any{}
-					if connData != nil {
-						if raw, jerr := json.Marshal(connData); jerr == nil {
-							_ = json.Unmarshal(raw, &acpData)
-						}
-					}
-					retryReq.ACPCredentials = func(ctx context.Context, _ map[string]any, cid string) (string, string, time.Time, error) {
-						return h.resolveACPCredentials(ctx, acpData, cid)
-					}
 				}
 				// Same client_id cloaking as the first attempt: a refreshed
 				// retry without ConnData would fall back to a random id and

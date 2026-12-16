@@ -3,14 +3,31 @@ package dashboard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"9router/proxy/internal/autoclawcheckin"
 	"9router/proxy/internal/proxy/oauth"
 )
+
+func waitForRefreshLockHolder(id string) error {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var buf [64 << 10]byte
+		n := runtime.Stack(buf[:], true)
+		if strings.Contains(string(buf[:n]), "WithRefreshLock") && strings.Contains(string(buf[:n]), "refreshAutoClawCheckinToken") {
+			return nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for refreshAutoClawCheckinToken to block on refresh lock %q", id)
+}
 
 func writeAutoClawJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -254,4 +271,147 @@ func TestAutoClawCheckinRefreshesOn401(t *testing.T) {
 	if !strings.Contains(conn.Data, `"Bearer tok-new"`) {
 		t.Errorf("stored access token not rotated: %s", conn.Data)
 	}
+}
+
+func TestAutoClawCheckinRefreshLockProxyAndCAS(t *testing.T) {
+	t.Run("adopts already-fresh token under refresh lock", func(t *testing.T) {
+		oauth.ResetRefreshCache()
+		t.Cleanup(oauth.ResetRefreshCache)
+		repo, cleanup := setupTestDB(t)
+		t.Cleanup(cleanup)
+		stored := `{"accessToken":"Bearer tok-stale","apiKey":"rt-old|dev-1|key-1","refreshToken":"rt-old","expiresAt":"2000-01-01T00:00:00Z","providerSpecificData":{"deviceId":"dev-1"}}`
+		if err := repo.CreateProviderConnectionFull(t.Context(), "c-lock", "autoclaw", "oauth", "c-lock", nil, stored); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		registerStubRefresher(t, "autoclaw", func(context.Context, *oauth.Params) (*oauth.TokenResult, error) {
+			calls.Add(1)
+			return &oauth.TokenResult{AccessToken: "Bearer tok-from-refresher", RefreshToken: "rt-new", ExpiresIn: 3600}, nil
+		})
+		h := &DashboardHandler{Repo: repo}
+		done := make(chan struct{})
+		var gotToken string
+		var gotErr error
+		err := oauth.WithRefreshLock("c-lock", func() error {
+			go func() {
+				defer close(done)
+				gotToken, gotErr = h.refreshAutoClawCheckinToken(t.Context(), autoclawcheckin.Account{
+					Provider: "autoclaw", ID: "c-lock", Token: "Bearer tok-stale", DeviceID: "dev-1", AppKey: "key-1",
+				})
+			}()
+			if err := waitForRefreshLockHolder("c-lock"); err != nil {
+				return err
+			}
+			// Simulate another caller finishing rotation before releasing the lock.
+			return repo.UpdateConnectionData(t.Context(), "c-lock", `{"accessToken":"Bearer tok-fresh","apiKey":"rt-fresh|dev-1|key-1","refreshToken":"rt-fresh","expiresAt":"2099-01-01T00:00:00Z","providerSpecificData":{"deviceId":"dev-1"}}`)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if gotErr != nil || gotToken != "Bearer tok-fresh" || calls.Load() != 0 {
+			t.Fatalf("expected adopted fresh token without refresher call: token=%q err=%v calls=%d", gotToken, gotErr, calls.Load())
+		}
+	})
+
+	t.Run("uses scoped proxy client and fails closed when proxy unavailable or ChatH nil", func(t *testing.T) {
+		oauth.ResetRefreshCache()
+		t.Cleanup(oauth.ResetRefreshCache)
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer proxySrv.Close()
+
+		// Case 1: valid connection proxy via ChatH.OAuthClient
+		chatH, repo, cleanup := newReactiveAdapterEnv(t)
+		defer cleanup()
+		stored := `{"accessToken":"Bearer tok-stale","apiKey":"rt-old|dev-1|key-1","refreshToken":"rt-old","expiresAt":"2000-01-01T00:00:00Z","providerSpecificData":{"deviceId":"dev-1","connectionProxyEnabled":true,"connectionProxyUrl":"` + proxySrv.URL + `"}}`
+		if err := repo.CreateProviderConnectionFull(t.Context(), "c-proxy", "autoclaw", "oauth", "c-proxy", nil, stored); err != nil {
+			t.Fatal(err)
+		}
+		var sawProxyClient bool
+		registerStubRefresher(t, "autoclaw", func(_ context.Context, p *oauth.Params) (*oauth.TokenResult, error) {
+			if p.Client != nil && p.Client.Transport != nil {
+				sawProxyClient = true
+			}
+			return &oauth.TokenResult{AccessToken: "Bearer tok-new", RefreshToken: "rt-new", ExpiresIn: 3600}, nil
+		})
+		dash := NewDashboardHandler(repo)
+		dash.ChatH = chatH
+		tok, err := dash.refreshAutoClawCheckinToken(t.Context(), autoclawcheckin.Account{
+			Provider: "autoclaw", ID: "c-proxy", Token: "Bearer tok-stale", DeviceID: "dev-1", AppKey: "key-1",
+		})
+		if err != nil || tok != "Bearer tok-new" || !sawProxyClient {
+			t.Fatalf("expected scoped proxy client refresh: tok=%q sawProxy=%v err=%v", tok, sawProxyClient, err)
+		}
+
+		// Case 2: proxyPoolId set with ChatH == nil fails closed without calling refresher.
+		pooled := `{"accessToken":"Bearer tok-stale","apiKey":"rt-old|dev-1|key-1","refreshToken":"rt-old","expiresAt":"2000-01-01T00:00:00Z","providerSpecificData":{"deviceId":"dev-1","proxyPoolId":"pool-1"}}`
+		if err := repo.CreateProviderConnectionFull(t.Context(), "c-nil-chat", "autoclaw", "oauth", "c-nil-chat", nil, pooled); err != nil {
+			t.Fatal(err)
+		}
+		var nilChatCalls atomic.Int32
+		registerStubRefresher(t, "autoclaw", func(context.Context, *oauth.Params) (*oauth.TokenResult, error) {
+			nilChatCalls.Add(1)
+			return &oauth.TokenResult{AccessToken: "Bearer leak", RefreshToken: "rt-leak", ExpiresIn: 3600}, nil
+		})
+		dashNoChat := NewDashboardHandler(repo)
+		if tok, err := dashNoChat.refreshAutoClawCheckinToken(t.Context(), autoclawcheckin.Account{
+			Provider: "autoclaw", ID: "c-nil-chat", Token: "Bearer tok-stale", DeviceID: "dev-1", AppKey: "key-1",
+		}); err == nil || tok != "" || nilChatCalls.Load() != 0 {
+			t.Fatalf("expected fail-closed with proxyPoolId and nil ChatH: tok=%q err=%v calls=%d", tok, err, nilChatCalls.Load())
+		}
+
+		// Case 3: broken proxy with ChatH present fails closed without calling refresher.
+		broken := `{"accessToken":"Bearer tok-stale","apiKey":"rt-old|dev-1|key-1","refreshToken":"rt-old","expiresAt":"2000-01-01T00:00:00Z","providerSpecificData":{"deviceId":"dev-1","connectionProxyEnabled":true,"connectionProxyUrl":"invalid"}}`
+		if err := repo.CreateProviderConnectionFull(t.Context(), "c-bad-proxy", "autoclaw", "oauth", "c-bad-proxy", nil, broken); err != nil {
+			t.Fatal(err)
+		}
+		if tok, err := dash.refreshAutoClawCheckinToken(t.Context(), autoclawcheckin.Account{
+			Provider: "autoclaw", ID: "c-bad-proxy", Token: "Bearer tok-stale", DeviceID: "dev-1", AppKey: "key-1",
+		}); err == nil || tok != "" || nilChatCalls.Load() != 0 {
+			t.Fatalf("expected fail-closed with invalid proxy: tok=%q err=%v calls=%d", tok, err, nilChatCalls.Load())
+		}
+		// An unbound connection can still inherit a provider-level pool.
+		if err := repo.UpdateSettingsRaw(map[string]any{
+			"providerStrategies": map[string]any{"autoclaw": map[string]any{"proxyPoolId": "pool-2"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.UpdateConnectionData(t.Context(), "c-nil-chat", `{"accessToken":"stale","refreshToken":"grant"}`); err != nil {
+			t.Fatal(err)
+		}
+		if tok, err := dashNoChat.refreshAutoClawCheckinToken(t.Context(), autoclawcheckin.Account{
+			Provider: "autoclaw", ID: "c-nil-chat", Token: "stale",
+		}); err == nil || tok != "" || nilChatCalls.Load() != 0 {
+			t.Fatalf("expected fail-closed with provider pool and nil ChatH: err=%v calls=%d", err, nilChatCalls.Load())
+		}
+	})
+
+	t.Run("rejects CAS write on concurrent reconnect", func(t *testing.T) {
+		oauth.ResetRefreshCache()
+		t.Cleanup(oauth.ResetRefreshCache)
+		repo, cleanup := setupTestDB(t)
+		t.Cleanup(cleanup)
+		stored := `{"accessToken":"Bearer tok-stale","apiKey":"rt-old|dev-1|key-1","refreshToken":"rt-old","expiresAt":"2000-01-01T00:00:00Z","providerSpecificData":{"deviceId":"dev-1"}}`
+		if err := repo.CreateProviderConnectionFull(t.Context(), "c-cas", "autoclaw", "oauth", "c-cas", nil, stored); err != nil {
+			t.Fatal(err)
+		}
+		registerStubRefresher(t, "autoclaw", func(ctx context.Context, _ *oauth.Params) (*oauth.TokenResult, error) {
+			if err := repo.UpdateConnectionData(ctx, "c-cas", `{"accessToken":"Bearer reconnected","apiKey":"rt-reconnected|dev-1|key-1","refreshToken":"rt-reconnected"}`); err != nil {
+				return nil, err
+			}
+			return &oauth.TokenResult{AccessToken: "Bearer stale-rot", RefreshToken: "rt-stale-rot", ExpiresIn: 3600}, nil
+		})
+		dash := NewDashboardHandler(repo)
+		if tok, err := dash.refreshAutoClawCheckinToken(t.Context(), autoclawcheckin.Account{
+			Provider: "autoclaw", ID: "c-cas", Token: "Bearer tok-stale", DeviceID: "dev-1", AppKey: "key-1",
+		}); err == nil || tok != "" {
+			t.Fatalf("expected CAS error on concurrent reconnect: tok=%q err=%v", tok, err)
+		}
+		row, err := repo.GetProviderConnectionByID("c-cas")
+		if err != nil || row == nil || !strings.Contains(row.Data, "rt-reconnected") {
+			t.Fatalf("concurrent reconnect overwritten: err=%v data=%q", err, row.Data)
+		}
+	})
 }

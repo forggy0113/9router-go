@@ -152,6 +152,20 @@ func TestRequestDetailRowStillMasksAPastedCredential(t *testing.T) {
 	}
 }
 
+func TestSuccessDetailMasksPIIAndCredential(t *testing.T) {
+	piiEnvs(t, true)
+	const address = "billing@acme-corp.com"
+	data := storedDetailData(t, []map[string]any{
+		{"role": "user", "content": "mail " + address + " key " + pastedKey},
+	})
+	if strings.Contains(data, address) || !strings.Contains(data, "[EMAIL_REDACTED]") {
+		t.Error("stored success row did not mask the email")
+	}
+	if strings.Contains(data, pastedKey) || !strings.Contains(data, "[REDACTED]") {
+		t.Error("stored success row skipped the credential mask when PII was present")
+	}
+}
+
 // TestRequestDetailRowCompactsOversizedResponseImage pins the one compaction the
 // map walk used to do for the success row: an oversized inline image in the
 // response content is replaced by its reference, and an ordinary response is

@@ -40,6 +40,7 @@ func SetupRoutes(r interface {
 
 	dashH := dashboard.NewDashboardHandler(repo, ts)
 	if chatH != nil {
+		dashH.ChatH = chatH
 		dashH.SemanticCache = chatH.SemanticCache
 		// The resilience layer is owned by the data plane, because that is the
 		// side that consults it on every request. The dashboard holds the same
@@ -209,6 +210,7 @@ func SetupRoutes(r interface {
 	// route for the same reason as api-keys above.
 	r.Get("/api/usage/autoclaw-credits", dashH.HandleGetAutoClawCredits)
 	r.Get("/api/usage/{connectionId}", dashH.HandleGetConnectionUsage)
+	r.Get("/api/usage/{connectionId}/auto-ping", dashH.HandleGetAutoPing)
 	r.Get("/api/usage/{connectionId}/reset-credits", dashH.HandleListCodexResetCredits)
 	r.Post("/api/usage/{connectionId}/reset-credits/consume", dashH.HandleConsumeCodexResetCredit)
 	// GLM Reset Cards (Z.ai international)

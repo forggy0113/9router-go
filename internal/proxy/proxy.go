@@ -232,6 +232,35 @@ func isDeadKeepAliveSocket(err error, resp *http.Response) bool {
 	return strings.Contains(strings.ToLower(err.Error()), idleConnClosedError)
 }
 
+// withoutRewind prevents the transport from rebuilding a dispatched model POST.
+func withoutRewind(req *http.Request) *http.Request {
+	if req.GetBody != nil {
+		req = req.WithContext(req.Context())
+		req.GetBody = nil
+	}
+	return req
+}
+
+// DoHTTP preserves client.Do semantics except for requests marked WithoutReplay.
+// Keep the redirect response intact: callers classify failures by status and body.
+func DoHTTP(client *http.Client, req *http.Request) (*http.Response, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	if !ReplayDisabled(req.Context()) {
+		return client.Do(req)
+	}
+	if err := ClaimModelDispatch(req.Context()); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	clone := *client
+	clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return clone.Do(withoutRewind(req))
+}
+
 // send performs one attempt through client, defaulting to the shared client.
 //
 // One attempt may land on an idle keep-alive socket the upstream edge already
@@ -250,8 +279,8 @@ func send(client *http.Client, req *http.Request) (*http.Response, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
-	if !isDeadKeepAliveSocket(err, resp) {
+	resp, err := DoHTTP(client, req)
+	if ReplayDisabled(req.Context()) || !isDeadKeepAliveSocket(err, resp) {
 		return resp, err
 	}
 	if req.GetBody == nil || req.Context().Err() != nil {
@@ -460,6 +489,8 @@ func doRequestOnce(ctx context.Context, client *http.Client, method, url string,
 	resp, err := send(client, req)
 
 	switch {
+	case ReplayDisabled(ctx):
+		// Keep the original response or error, even on proxy or TLS failure.
 	case isCertificateFailure(err):
 		if strictTLSRequested() {
 			break

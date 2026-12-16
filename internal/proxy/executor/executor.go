@@ -9,6 +9,7 @@ import (
 
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy/oauth"
 )
 
 // LeaseStore is the cross-process session coordination backend,
@@ -57,7 +58,11 @@ type Request struct {
 	// the connection row. Provider-scoped: AutoClaw rotates refresh_token on
 	// every refresh, and reusing the old one breaks the next request once the
 	// dedup cache expires.
-	PersistCredentials func(ctx context.Context, connectionID string, accessToken, refreshToken string) error
+	PersistCredentials func(ctx context.Context, connectionID string, result *oauth.TokenResult) error
+	// RotateAutoClaw runs one serialized AutoClaw token rotation (pre-flight or
+	// forced 401 retry) under the per-connection refresh lock, adopting an
+	// already-fresh snapshot or rotating and committing via snapshot CAS.
+	RotateAutoClaw func(ctx context.Context, force bool, deviceID, baseURL string) (accessToken string, err error)
 	// OnUpstreamError is an optional provider-scoped retry hook. It receives
 	// the upstream status and a bounded copy of the error body and returns a
 	// rewritten request body when the refusal is caused by a fixable param

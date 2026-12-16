@@ -228,8 +228,8 @@ func forwardOpenCode(ctx context.Context, send, sendDirect func() (*http.Respons
 	if isOpenCodeTerminalRefusal(ue) {
 		return nil, ue
 	}
-	// The caller forbade routing around its proxy; report the refusal instead.
-	if proxy.StrictProxy(ctx) {
+	// A direct replay would bypass a strict proxy or exceed a single request.
+	if proxy.StrictProxy(ctx) || proxy.ReplayDisabled(ctx) {
 		return nil, err
 	}
 	// A replay that was itself refused says this egress is out, not that the
@@ -330,6 +330,9 @@ func forwardOpenCodeRotating(ctx context.Context, send, sendDirect func() (*http
 		}
 		if isOpenCodeSpentSession(ue) && drop != nil {
 			drop()
+		}
+		if proxy.ReplayDisabled(ctx) {
+			return nil, err
 		}
 		if isOpenCodeOverload(ue) && attempt < openCodeOverloadAttempts {
 			delay := min(openCodeOverloadBaseDelay*time.Duration(attempt), openCodeOverloadMaxDelay)

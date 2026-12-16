@@ -32,6 +32,10 @@ import (
 // accounting, cooling down — stays with the router; this returns an
 // *UpstreamError carrying the status it has to act on.
 func ForwardGeminiWeb(w http.ResponseWriter, req *Request) error {
+	// This session transport bypasses the gateway's egress and dispatch guards.
+	if proxy.ReplayDisabled(req.Ctx) {
+		return geminiWebFailure(http.StatusBadRequest, "gemini-web does not support auto-ping")
+	}
 	envelope, err := geminiWebParseRequest(req)
 	if err != nil {
 		return err

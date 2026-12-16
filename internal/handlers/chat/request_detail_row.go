@@ -97,8 +97,8 @@ type requestDetailResponse struct {
 	Content any `json:"content"`
 }
 
-// redactStoredDetailBytes runs the stored-secret gate over a marshaled detail
-// row and returns the rewritten bytes when a credential is found.
+// redactStoredDetailBytes masks credentials before the optional PII pass.
+// Both paths decode the row at most once.
 //
 // The gate scans wire bytes, and the row carries two of its own false
 // positives: the masked apiKey value starts with sk-, and the field NAME
@@ -109,18 +109,15 @@ type requestDetailResponse struct {
 // makes the splice decline, which costs the walk and never a leak: the walk
 // masks a real credential either way.
 func redactStoredDetailBytes(row []byte) ([]byte, bool) {
-	if redacted, changed := redactStoredPIIRow(row); changed {
-		return redacted, true
-	}
 	if !guardrails.HasSecretShape(stripJSONMember(row, "apiKey")) {
-		return row, false
+		return redactStoredPIIRow(row)
 	}
 	var generic map[string]any
 	if err := json.Unmarshal(row, &generic); err != nil {
 		return row, false
 	}
 	mutated, _ := storedSecretEngine.ScanJSON(generic)
-	compacted := compactOversizedImages(mutated)
+	compacted := redactStoredPIIFields(compactOversizedImages(mutated))
 	out, err := json.Marshal(compacted)
 	if err != nil {
 		return row, false

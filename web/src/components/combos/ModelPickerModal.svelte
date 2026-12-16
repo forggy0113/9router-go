@@ -17,6 +17,7 @@
     resolveFilteredCombos,
     resolveFilteredGroups,
     resolveModelPickerGroups,
+    type PickerProviderScope,
   } from './pickerData'
   import { EMPTY_PICKER_EXTRAS, loadPickerExtras } from './pickerExtras'
   import { emailPrivacy, formatEmailLabel } from '../../lib/privacy'
@@ -25,7 +26,8 @@
 
   interface Props {
     isOpen: boolean
-    target: 'combo' | 'vision' | 'audio' | 'judge' | 'router' | 'key'
+    target: 'combo' | 'vision' | 'audio' | 'judge' | 'router' | 'key' | 'autoping'
+    providerScope?: PickerProviderScope
     connections?: ProviderConnection[]
     combos?: Combo[]
     providerNodes?: ProviderNode[]
@@ -44,6 +46,7 @@
   let {
     isOpen,
     target,
+    providerScope,
     connections = [],
     combos = [],
     providerNodes = [],
@@ -58,6 +61,8 @@
     onClose,
   }: Props = $props()
 
+  const titleId = $props.id()
+
   /**
    * Live catalogues for the CLI-tool providers, keyed by provider id. These
    * change upstream faster than the static bundle, so the picker reads them
@@ -70,7 +75,7 @@
   // A failed fetch leaves that provider on the static bundle instead of
   // emptying it.
   $effect(() => {
-    if (!isOpen) return
+    if (!isOpen || providerScope) return
     void fetchLiveProviderModels(connections, LIVE_CATALOG_PROVIDERS, (id) =>
       api.getConnectionModels(id)
     ).then((next) => {
@@ -82,17 +87,23 @@
   let fetchedExtras = $state<ResolvedPickerExtras>(cachedPickerExtras ?? EMPTY_PICKER_EXTRAS)
 
   $effect(() => {
-    if (isOpen) {
-      searchQuery = ''
-      // Upstream parity (ComboFormModal fetchModalData): aliases drive
-      // passthrough + custom-node rows; customs/disabled complete the merge.
-      // One batch, one write: three chained fetches each published their own
-      // $state and rebuilt the whole pill list on every settle (#61).
-      void loadPickerExtras(api).then((extras) => {
-        cachedPickerExtras = extras
-        fetchedExtras = extras
-      })
+    if (!isOpen) return
+    searchQuery = ''
+    if (providerScope) {
+      if (deprecations || !providerScope.id) return
+      void api.getModelDeprecations(providerScope.id).then((res) => {
+        fetchedExtras = { ...EMPTY_PICKER_EXTRAS, deprecations: res.deprecations }
+      }).catch(() => null)
+      return
     }
+    // Upstream parity (ComboFormModal fetchModalData): aliases drive
+    // passthrough + custom-node rows; customs/disabled complete the merge.
+    // One batch, one write: three chained fetches each published their own
+    // $state and rebuilt the whole pill list on every settle (#61).
+    void loadPickerExtras(api).then((extras) => {
+      cachedPickerExtras = extras
+      fetchedExtras = extras
+    })
   })
 
   // The picker opens over Create/Edit Combo. Registering on the shared stack
@@ -123,6 +134,7 @@
       disabledModels: disabledModels ?? fetchedExtras.disabledModels,
       deprecations: deprecations ?? fetchedExtras.deprecations,
       liveModels,
+      providerScope,
     })
   )
   let filteredCombos = $derived(
@@ -159,6 +171,7 @@
       class="relative w-full max-w-md bg-surface border border-border-subtle rounded-[14px] shadow-[var(--shadow-elev)] fade-in overflow-hidden flex flex-col max-h-[85vh] z-10 p-4!"
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
     >
       <!-- Header (traffic lights + title) -->
       <div class="flex items-center justify-between p-2 border-b border-border-subtle -m-4 mb-4">
@@ -176,7 +189,7 @@
             <div class="w-4 h-4 rounded-full bg-[#3a3a3a]/20 dark:bg-white/15 cursor-not-allowed"></div>
             <div class="w-4 h-4 rounded-full bg-[#3a3a3a]/20 dark:bg-white/15 cursor-not-allowed"></div>
           </div>
-          <h2 class="text-lg font-semibold text-text-main">
+          <h2 id={titleId} class="text-lg font-semibold text-text-main">
             {target === 'vision'
               ? 'Add Vision Model'
               : target === 'audio'
@@ -187,7 +200,9 @@
                     ? 'Select System One Router'
                     : target === 'key'
                       ? 'Models this key may call'
-                      : 'Add Model to Combo'}
+                      : target === 'autoping'
+                        ? 'Select Ping Model'
+                        : 'Add Model to Combo'}
           </h2>
         </div>
         <button
@@ -206,7 +221,9 @@
         <span>
           {target === 'key'
             ? 'Click to add or remove a model. The change is applied when the policy is saved.'
-            : 'Click to add, click again to remove. Changes are saved automatically.'}
+            : target === 'autoping'
+              ? 'Click a model to use for this auto-ping rule.'
+              : 'Click to add, click again to remove. Changes are saved automatically.'}
         </span>
       </div>
 

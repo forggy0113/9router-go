@@ -48,6 +48,21 @@ func TestRedactStoredSecretsMasksPIIOnlyWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestStoredPIILeavesCallerPayloadIntact(t *testing.T) {
+	piiEnvs(t, true)
+	const address = "billing@acme-corp.com"
+	message := map[string]any{"content": address}
+	messages := []any{message, address}
+	payload := map[string]any{"messages": messages}
+	out := mustJSONForPII(t, redactStoredSecrets(payload))
+	if strings.Contains(out, address) || strings.Count(out, "[EMAIL_REDACTED]") != 2 {
+		t.Error("PII was not masked in both stored values")
+	}
+	if message["content"] != address || messages[1] != address {
+		t.Error("PII redaction changed the caller's nested map or slice")
+	}
+}
+
 // The success path masks the marshaled row; the credential gate must not skip
 // the PII walk for a row that carries no credential shape.
 func TestRedactStoredDetailBytesMasksPIIOnlyWhenEnabled(t *testing.T) {

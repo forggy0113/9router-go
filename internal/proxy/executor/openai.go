@@ -159,7 +159,7 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 	}
 	// The response body is transferred to bodyCloser below, not leaked here.
 	resp, err := proxy.ForwardOpenAI(req.Ctx, req.Client, req.Config, req.APIKey, body, req.IsStream) //nolint:bodyclose
-	if err != nil && req.OnUpstreamError != nil {
+	if err != nil && req.OnUpstreamError != nil && !proxy.ReplayDisabled(req.Ctx) {
 		// Non-2xx answers arrive as a typed UpstreamError with the body already
 		// captured. A provider-scoped hook may repair a fixable param; replay
 		// at most once, then fall through to the original error.

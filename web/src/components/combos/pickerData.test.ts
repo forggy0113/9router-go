@@ -636,4 +636,91 @@ describe('pickerData', () => {
     // inactive connection's model is absent.
     assert.deepStrictEqual(ids, ['alpha/model-a', 'shared/model-x', 'beta/model-b'])
   })
+
+  it('scopes picker groups to a single provider with exact model values and excludes combos for autoping', () => {
+    const connections: ProviderConnection[] = [
+      conn('conn-oai', 'openai', 1),
+      conn('conn-ag', 'antigravity', 1),
+    ]
+    const combos: Combo[] = [
+      {
+        id: 'c1',
+        name: 'combo-fast',
+        kind: null,
+        models: JSON.stringify(['ag/gemini-flash']),
+        strategy: 'fallback',
+        createdAt: '',
+        updatedAt: '',
+      },
+    ]
+
+    const groups = resolveModelPickerGroups(connections, [], {
+      providerScope: {
+        id: 'claude',
+        name: 'Claude Code',
+        models: ['claude-haiku-4-5-20251001', 'claude-sonnet-5', 'claude-custom-ping', 'claude-sonnet-5', ''],
+      },
+      deprecations: {
+        'claude/claude-custom-ping': { status: 'gone' },
+      },
+    })
+
+    // Only the single scoped provider group is returned — connected other providers
+    // and no-auth catalog providers (opencode, searxng) are excluded.
+    assert.strictEqual(groups.length, 1)
+    assert.strictEqual(groups[0].id, 'claude')
+    assert.strictEqual(groups[0].name, 'Claude Code')
+    assert.deepStrictEqual(
+      groups[0].models.map((m) => ({ id: m.id, value: m.value })),
+      [
+        { id: 'claude-haiku-4-5-20251001', value: 'claude-haiku-4-5-20251001' },
+        { id: 'claude-sonnet-5', value: 'claude-sonnet-5' },
+        { id: 'claude-custom-ping', value: 'claude-custom-ping' },
+      ]
+    )
+
+    const haiku = groups[0].models.find((m) => m.id === 'claude-haiku-4-5-20251001')
+    const sonnet = groups[0].models.find((m) => m.id === 'claude-sonnet-5')
+    const custom = groups[0].models.find((m) => m.id === 'claude-custom-ping')
+    assert.ok(haiku && sonnet && custom)
+    assert.strictEqual(haiku.name, 'Claude 4.5 Haiku')
+    assert.strictEqual(sonnet.name, 'Claude Sonnet 5')
+    assert.strictEqual(sonnet.caps.vision, true)
+    assert.strictEqual(custom.name, 'claude-custom-ping')
+    assert.strictEqual(custom.deprecated, true)
+    assert.strictEqual(haiku.deprecated, false)
+
+    const exactID = ' vendor/Model:Variant '
+    const [synthetic] = resolveModelPickerGroups(connections, [], {
+      providerScope: { id: 'synthetic', name: 'Synthetic', models: [exactID] },
+    })
+    assert.strictEqual(synthetic.models[0].id, exactID)
+    assert.strictEqual(synthetic.models[0].value, exactID)
+
+    // Empty model list under providerScope yields no groups instead of falling back.
+    assert.deepStrictEqual(
+      resolveModelPickerGroups(connections, [], {
+        providerScope: { id: 'claude', name: 'Claude Code', models: [] },
+      }),
+      []
+    )
+
+    // Autoping target suppresses the Combos section.
+    assert.deepStrictEqual(resolveFilteredCombos(combos, undefined, '', 'autoping'), [])
+
+    // Search filtering (-exclude and /regex/) works on scoped groups while keeping exact values.
+    const withoutHaiku = resolveFilteredGroups(groups, '-haiku', 'autoping')
+    assert.strictEqual(withoutHaiku.length, 1)
+    assert.deepStrictEqual(
+      withoutHaiku[0].models.map((m) => m.value).sort(),
+      ['claude-custom-ping', 'claude-sonnet-5']
+    )
+
+    const regexOnly = resolveFilteredGroups(groups, '/20251001$/', 'autoping')
+    assert.strictEqual(regexOnly.length, 1)
+    assert.deepStrictEqual(
+      regexOnly[0].models.map((m) => m.value),
+      ['claude-haiku-4-5-20251001']
+    )
+  })
 })

@@ -424,3 +424,32 @@ func TestFetch_SuccessWithDefaultClient(t *testing.T) {
 		t.Errorf("expected plan plus, got %s", u.Plan)
 	}
 }
+
+func TestParseUsageNestedBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name, outer, inner string
+		reached            bool
+	}{
+		{"outer refusal", `"allowed":false,`, "", false},
+		{"outer limit", `"limit_reached":true,`, `"limit_reached":false,`, true},
+		{"inner limit", `"limit_reached":false,`, `"limit_reached":true,`, true},
+		{"inner refusal", `"allowed":true,`, `"allowed":false,`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"rate_limit":{` + tc.outer + `"rate_limit":{` + tc.inner + `"primary_window":{"used_percent":0,"reset_at":null},"secondary_window":{"used_percent":0}}}}`
+			q, err := ParseUsage([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if q.Session == nil || !q.Session.Blocked || q.Weekly == nil || !q.Weekly.Blocked {
+				t.Error("lost blocking verdict")
+			}
+			if tc.reached && (q.LimitReached == nil || !*q.LimitReached) {
+				t.Error("lost limit_reached")
+			}
+			if !tc.reached && q.LimitReached != nil {
+				t.Error("invented limit_reached")
+			}
+		})
+	}
+}

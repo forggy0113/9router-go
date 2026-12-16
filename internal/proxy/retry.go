@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"9router/proxy/internal/log"
@@ -30,6 +31,48 @@ var transientRetryPolicy = map[int]transientRetry{
 type transientRetry struct {
 	attempts int
 	delay    time.Duration
+}
+
+type noReplayKey struct{}
+
+type dispatchScope struct{ sent *atomic.Bool }
+
+// WithoutReplay gives a trigger and all its descendants one model attempt.
+func WithoutReplay(ctx context.Context) context.Context {
+	if ReplayDisabled(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, noReplayKey{}, dispatchScope{sent: new(atomic.Bool)})
+}
+
+// NonModelCall preserves egress and redirect restrictions for setup and polling
+// without spending the model attempt. Use only on the auxiliary call itself.
+func NonModelCall(ctx context.Context) context.Context {
+	if !ReplayDisabled(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, noReplayKey{}, dispatchScope{})
+}
+
+// ReplayDisabled also applies to executor-owned retries, such as forced refresh on 401.
+func ReplayDisabled(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(noReplayKey{}) != nil
+}
+
+// ClaimModelDispatch runs at each transport exit, before any bytes can be sent.
+// Even a failed send spends the attempt: the provider may have received it.
+func ClaimModelDispatch(ctx context.Context) error {
+	scope, _ := ctx.Value(noReplayKey{}).(dispatchScope)
+	if scope.sent != nil && !scope.sent.CompareAndSwap(false, true) {
+		return errors.New("auto-ping model already dispatched")
+	}
+	return nil
+}
+
+// ModelDispatched distinguishes a real attempt from a local executor response.
+func ModelDispatched(ctx context.Context) bool {
+	scope, _ := ctx.Value(noReplayKey{}).(dispatchScope)
+	return scope.sent != nil && scope.sent.Load()
 }
 
 type seatBudgetCtxKey struct{}
@@ -70,7 +113,7 @@ func retryTransientUpstream(
 
 	resp, err := executeAttempt()
 	var ue *UpstreamError
-	if !errors.As(err, &ue) {
+	if !errors.As(err, &ue) || ReplayDisabled(ctx) {
 		return resp, err
 	}
 

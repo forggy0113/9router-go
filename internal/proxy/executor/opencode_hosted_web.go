@@ -243,7 +243,10 @@ func hostedWebArgument(arguments, name string) string {
 // executeHostedWebCalls runs the calls through the handler-supplied lanes. A
 // failure is returned to the model as text, not as a dead turn: the model can
 // still answer, and the client learns nothing about an internal search error.
-func executeHostedWebCalls(ctx context.Context, req *Request, calls []hostedWebCall) []string {
+func executeHostedWebCalls(ctx context.Context, req *Request, calls []hostedWebCall) ([]string, error) {
+	if proxy.ReplayDisabled(ctx) {
+		return nil, proxy.UpstreamFailure(http.StatusBadGateway, "hosted tool requires another model request")
+	}
 	results := make([]string, len(calls))
 	for i, call := range calls {
 		var (
@@ -276,7 +279,7 @@ func executeHostedWebCalls(ctx context.Context, req *Request, calls []hostedWebC
 		}
 		results[i] = out
 	}
-	return results
+	return results, nil
 }
 
 func truncateHostedWebResult(s string, limit int) string {
@@ -372,7 +375,10 @@ func forwardHostedWebTurn(
 			return serveHostedWeb(w, req, nil, stripHostedWebCalls(aggregated, plan))
 		}
 
-		results := executeHostedWebCalls(ctx, req, calls)
+		results, err := executeHostedWebCalls(ctx, req, calls)
+		if err != nil {
+			return err
+		}
 		next, appendErr := appendHostedWebResults(current, calls, results)
 		if appendErr != nil {
 			// The exchange cannot be continued; the model's own answer is still

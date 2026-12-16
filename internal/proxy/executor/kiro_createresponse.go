@@ -378,7 +378,7 @@ func executeKiroCreateResponse(ctx context.Context, client *http.Client, url str
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusTooManyRequests && ctx.Err() == nil {
+	if resp.StatusCode == http.StatusTooManyRequests && ctx.Err() == nil && !proxy.ReplayDisabled(ctx) {
 		_ = resp.Body.Close()
 		select {
 		case <-time.After(kiroCreateResponseRetryDelay):

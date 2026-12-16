@@ -52,6 +52,9 @@ func (h *ChatHandler) walkPoolOnFreeTierRefusalWithExcluded(
 	if first == nil || f.ConnData == nil || h.Repo == nil || writerCommitted(f.W) {
 		return first
 	}
+	if _, isPing := f.W.(*pingResponseWriter); isPing {
+		return first
+	}
 	provider, model := f.Provider, f.Model
 	connData := f.ConnData
 	if connData.Provider == "" {

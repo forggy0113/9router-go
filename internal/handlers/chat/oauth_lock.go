@@ -1,11 +1,13 @@
 package chat
 
 import (
+	"context"
 	"net/http"
 	"time"
 
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/log"
+	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 )
 
@@ -27,6 +29,26 @@ func (h *ChatHandler) parkRejectedOAuthAccount(connectionID string, refreshErr e
 	}
 	log.Warn("oauth", "oauth grant rejected, account parked",
 		"conn", connectionID, "until", until.Format(time.RFC3339), "failures", failures)
+	return true
+}
+
+// parkRejectedOAuthAccountSnapshot parks the account only when the stored row
+// still matches the snapshot whose grant was rejected (for CAS-guarded
+// providers), preventing a stale dead-grant error from parking a rebound row.
+func (h *ChatHandler) parkRejectedOAuthAccountSnapshot(ctx context.Context, conn *models.ProviderConnection, refreshErr error) bool {
+	if conn == nil || conn.ID == "" || h.Repo == nil || !providers.IsRefreshGrantDead(refreshErr) {
+		return false
+	}
+	if !UsesOAuthSnapshotCAS(conn.Provider) {
+		return h.parkRejectedOAuthAccount(conn.ID, refreshErr)
+	}
+	until, failures, err := h.Repo.RecordConnectionOAuthFailureIfUnchanged(ctx, conn, http.StatusUnauthorized, refreshErr)
+	if err != nil {
+		log.Warn("oauth", "park rejected account skipped", "conn", conn.ID, "error", err)
+		return false
+	}
+	log.Warn("oauth", "oauth grant rejected, account parked",
+		"conn", conn.ID, "until", until.Format(time.RFC3339), "failures", failures)
 	return true
 }
 

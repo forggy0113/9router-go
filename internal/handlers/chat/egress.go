@@ -1,9 +1,11 @@
 package chat
 
 import (
+	"fmt"
 	"strings"
 
 	"9router/proxy/internal/providers"
+	internalproxy "9router/proxy/internal/proxy"
 )
 
 // Egress describes the path a request actually left the host by, in a form a log
@@ -102,6 +104,23 @@ func subprocessProxyURL(connData *ConnectionData) string {
 		return ""
 	}
 	return connData.ResolvedProxyURL
+}
+
+// checkPingSubprocessEgress refuses an auto-ping on an ACP subprocess provider
+// whose assigned proxy is an edge relay or otherwise cannot be forwarded to the
+// CLI child process, preventing a silent fallback to direct/ambient egress.
+func checkPingSubprocessEgress(provider string, connData *ConnectionData) error {
+	if !isACPProvider(provider) || connData == nil {
+		return nil
+	}
+	if connData.ResolvedProxyIsRelay {
+		return fmt.Errorf("%w: %s subprocess cannot route through edge relay proxy", internalproxy.ErrStrictProxyRequired, provider)
+	}
+	enabled, _ := connData.ProviderSpecificData["connectionProxyEnabled"].(bool)
+	if (connData.ProxyPoolID != "" || connData.ConnectionProxyEnabled || enabled) && subprocessProxyURL(connData) == "" {
+		return fmt.Errorf("%w: %s subprocess has no usable proxy url", internalproxy.ErrStrictProxyRequired, provider)
+	}
+	return nil
 }
 
 // legacyProxyFields reads the pre-pool per-connection proxy, which predates

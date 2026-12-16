@@ -168,7 +168,10 @@ func runResponsesWebLoop(
 			return jsonResponse(req.Ctx, out, bytes.NewReader(stripped), req.TranslateResp, req.ResponseBuf)
 		}
 
-		results := executeHostedWebCalls(ctx, req, calls)
+		results, err := executeHostedWebCalls(ctx, req, calls)
+		if err != nil {
+			return err
+		}
 		next, appendErr := appendResponsesWebResults(current, calls, results)
 		if appendErr != nil {
 			return serve(raw)

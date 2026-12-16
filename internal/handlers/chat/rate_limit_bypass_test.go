@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"9router/proxy/internal/db"
+	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/models"
 )
 
@@ -161,5 +162,23 @@ func TestPinnedConnectionIneligible_FlaggedKeepsReauthAndBanParks(t *testing.T) 
 				t.Fatalf("ineligible = %v (%s), want %v", ineligible, reason, tt.wantIneligible)
 			}
 		})
+	}
+}
+
+// A probe pinned to one account refuses a model the operator disabled; a
+// normal request keeps the existing visibility rules.
+func TestPinnedProbeRefusesDisabledModel(t *testing.T) {
+	handler, cleanup := setupHandlerForForward(t)
+	defer cleanup()
+	if err := handler.Repo.SetKV("disabledModels", "deepseek", `["deepseek-chat"]`); err != nil {
+		t.Fatal(err)
+	}
+	conn := &models.ProviderConnection{ID: "c", Provider: "deepseek", IsActive: 1, Data: `{"apiKey":"sk-x"}`}
+	probe := handlerutil.WithProbeContext(context.Background())
+	if bad, reason := handler.pinnedConnectionIneligible(probe, conn, nil, "deepseek-chat"); !bad || reason != "model disabled" {
+		t.Fatalf("probe on disabled model: ineligible=%v reason=%q", bad, reason)
+	}
+	if bad, reason := handler.pinnedConnectionIneligible(probe, conn, nil, "deepseek-reasoner"); bad {
+		t.Fatalf("probe on enabled model refused: %q", reason)
 	}
 }

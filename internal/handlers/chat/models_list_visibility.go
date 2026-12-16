@@ -17,17 +17,23 @@ import (
 // disabledModelIndex collects the `disabledModels` KV scope the dashboard
 // writes to, keyed by both the stored alias and its canonical provider.
 func (h *ChatHandler) disabledModelIndex() map[string]map[string]bool {
+	disabled, _ := h.readDisabledModelIndex()
+	return disabled
+}
+
+func (h *ChatHandler) readDisabledModelIndex() (map[string]map[string]bool, error) {
 	disabled := make(map[string]map[string]bool)
 	if h.Repo == nil {
-		return disabled
+		return disabled, nil
 	}
 	disabledKV, err := h.Repo.GetKVScope("disabledModels")
 	if err != nil {
-		return disabled
+		return disabled, err
 	}
 	for prov, raw := range disabledKV {
 		var ids []string
 		if perr := json.Unmarshal([]byte(raw), &ids); perr != nil {
+			err = perr
 			continue
 		}
 		set := make(map[string]bool, len(ids)*2)
@@ -68,7 +74,7 @@ func (h *ChatHandler) disabledModelIndex() map[string]map[string]bool {
 			}
 		}
 	}
-	return disabled
+	return disabled, err
 }
 
 // modelDisabled reports whether a provider/model pair is parked in the

@@ -135,7 +135,7 @@ func ForwardWindsurf(w http.ResponseWriter, req *Request) error {
 		hreq.Header.Set(k, v)
 	}
 
-	resp, err := req.Client.Do(hreq)
+	resp, err := proxy.DoHTTP(req.Client, hreq)
 	if err != nil {
 		return &proxy.UpstreamError{StatusCode: http.StatusBadGateway, Body: []byte(`{"error":{"message":"windsurf: ` + err.Error() + `","type":"api_error"}}`)}
 	}

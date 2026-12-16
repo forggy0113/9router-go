@@ -129,6 +129,20 @@ func TestStoredPIISeesThroughZeroWidthObfuscation(t *testing.T) {
 	}
 }
 
+func TestStoredPIIDoesNotMutateInput(t *testing.T) {
+	piiOn(t, "redact")
+	const address = "billing@acme-corp.com"
+	message := map[string]any{"content": address}
+	messages := []any{message, address}
+	out, changed, _ := RedactStoredPII(messages)
+	if !changed || out.([]any)[1] != "[EMAIL_REDACTED]" {
+		t.Fatal("expected a masked copy of the message list")
+	}
+	if message["content"] != address || messages[1] != address {
+		t.Error("PII redaction changed the caller's map or slice")
+	}
+}
+
 func TestStoredPIIWalksNestedPayloads(t *testing.T) {
 	piiOn(t, "redact")
 	payload := map[string]any{

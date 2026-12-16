@@ -175,7 +175,7 @@ func ForwardGemini(ctx context.Context, client *http.Client, cfg *providers.Prov
 		req.Header.Set(k, v)
 	}
 
-	resp, err := client.Do(req)
+	resp, err := DoHTTP(client, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err
@@ -203,7 +203,7 @@ func ForwardGemini(ctx context.Context, client *http.Client, cfg *providers.Prov
 			antigravityRememberBare429Refusal(ctx, sendBody, resp)
 			// The re-send only happens while the request still has budget:
 			// once it is gone the 429 goes back to the caller as-is.
-			if retryAllowed {
+			if retryAllowed && !ReplayDisabled(ctx) {
 				// Translate the OpenAI body to Gemini, move the systemInstruction,
 				// then re-wrap for Antigravity.
 				geminiBody, terr := translator.TranslateOpenAIToGeminiWithSession(body, handlerutil.GetSessionID(ctx), apiKeyID)
@@ -261,7 +261,7 @@ func ForwardGemini(ctx context.Context, client *http.Client, cfg *providers.Prov
 			}
 			log.Warn("gemini", "upstream 400 request", "model", modelName, "bytes", len(sendBody), "error", string(errBody[:min(500, len(errBody))]), "preview", string(preview))
 		}
-		if bytes.Contains(errBody, []byte("thought signature")) || bytes.Contains(errBody, []byte("Thought signature")) {
+		if !ReplayDisabled(ctx) && (bytes.Contains(errBody, []byte("thought signature")) || bytes.Contains(errBody, []byte("Thought signature"))) {
 			log.Warn("gemini", "thought-signature request", "model", modelName, "bytes", len(sendBody), "error", string(errBody[:min(200, len(errBody))]))
 			preview := sendBody
 			if len(preview) > 4000 {

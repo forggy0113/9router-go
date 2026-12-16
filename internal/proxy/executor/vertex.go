@@ -401,11 +401,7 @@ func ForwardVertex(w http.ResponseWriter, req *Request) error {
 	for k, v := range providers.ApplyHeaderOverrides(nil, req.Config.HeaderOverrides) {
 		httpReq.Header.Set(k, v)
 	}
-	client := req.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(httpReq)
+	resp, err := proxy.DoHTTP(req.Client, httpReq)
 	if err != nil {
 		return fmt.Errorf("ForwardVertex: upstream request: %w", err)
 	}

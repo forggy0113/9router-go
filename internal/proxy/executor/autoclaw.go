@@ -76,25 +76,41 @@ func ForwardAutoclaw(w http.ResponseWriter, req *Request) error {
 		appKey = autoclawOAuthAppKey
 	}
 
-	result, err := oauth.Refresh(req.Ctx, &oauth.Params{
-		Client:               req.Client,
-		Provider:             "autoclaw",
-		RefreshToken:         refreshToken,
-		AccessToken:          "",
+	params := oauth.Params{
+		Client: req.Client, Provider: "autoclaw", RefreshToken: refreshToken,
 		ProviderSpecificData: map[string]string{"device_id": deviceID, "base_url": autoclawBase(req)},
-	})
-	if err != nil {
+	}
+	rotate := func() error {
+		if req.RotateAutoClaw != nil {
+			access, err := req.RotateAutoClaw(req.Ctx, params.Force, deviceID, autoclawBase(req))
+			if err != nil {
+				return err
+			}
+			params.AccessToken = access
+			return nil
+		}
+		return oauth.WithRefreshLock(req.ConnectionID, func() error {
+			result, err := oauth.Refresh(req.Ctx, &params)
+			if err != nil {
+				return err
+			}
+			params.AccessToken = result.AccessToken
+			next := strings.TrimPrefix(result.RefreshToken, "Bearer ")
+			if next == "" || next == params.RefreshToken {
+				return nil
+			}
+			params.RefreshToken = next
+			if req.PersistCredentials != nil && req.ConnectionID != "" {
+				if err := req.PersistCredentials(req.Ctx, req.ConnectionID, result); err != nil {
+					return fmt.Errorf("autoclaw: persist rotated credentials: %w", err)
+				}
+			}
+			return nil
+		})
+	}
+	if err := rotate(); err != nil {
 		return fmt.Errorf("autoclaw: rotate access token: %w", err)
 	}
-	accessToken := result.AccessToken
-	// The identity gateway rotates refresh_token on every refresh. Persist the
-	// new pair so the next request (after the dedup cache expires) does not
-	if req.PersistCredentials != nil && result.RefreshToken != "" && result.RefreshToken != refreshToken && req.ConnectionID != "" {
-		if err := req.PersistCredentials(req.Ctx, req.ConnectionID, result.AccessToken, result.RefreshToken); err != nil {
-			return fmt.Errorf("autoclaw: persist rotated credentials: %w", err)
-		}
-	}
-
 	body, err := autoclawBody(req.Body, req.IsStream)
 	if err != nil {
 		return fmt.Errorf("autoclaw: prepare body: %w", err)
@@ -104,7 +120,7 @@ func ForwardAutoclaw(w http.ResponseWriter, req *Request) error {
 	if model == "" {
 		return fmt.Errorf("autoclaw: request carries no model")
 	}
-	headers := autoclawHeaders(accessToken, req.IsStream, model, appKey)
+	headers := autoclawHeaders(params.AccessToken, req.IsStream, model, appKey)
 
 	// SendOnce rather than DoRequest: the 401 branch below is this
 	// executor's own single forced-refresh retry, so the generic transient
@@ -122,22 +138,15 @@ func ForwardAutoclaw(w http.ResponseWriter, req *Request) error {
 	// A 401 means the rotated access token was already stale (the background
 	// refresher may not have ticked yet). Force one refresh and retry once
 	// instead of surfacing a hard auth error.
-	if resp.StatusCode == http.StatusUnauthorized {
+	if resp.StatusCode == http.StatusUnauthorized && !proxy.ReplayDisabled(req.Ctx) {
 		if err := resp.Body.Close(); err != nil {
 			return fmt.Errorf("autoclaw: close response body: %w", err)
 		}
-		result, err = oauth.Refresh(req.Ctx, &oauth.Params{
-			Client:               req.Client,
-			Provider:             "autoclaw",
-			RefreshToken:         refreshToken,
-			AccessToken:          accessToken,
-			Force:                true,
-			ProviderSpecificData: map[string]string{"device_id": deviceID, "base_url": autoclawBase(req)},
-		})
-		if err != nil {
+		params.Force = true
+		if err := rotate(); err != nil {
 			return fmt.Errorf("autoclaw: force refresh after 401: %w", err)
 		}
-		headers = autoclawHeaders(result.AccessToken, req.IsStream, model, appKey)
+		headers = autoclawHeaders(params.AccessToken, req.IsStream, model, appKey)
 		resp, err = proxy.SendOnce(req.Ctx, req.Client, http.MethodPost, autoclawBase(req)+autoclawChatPath, headers, body)
 		if err != nil {
 			return fmt.Errorf("autoclaw: upstream retry: %w", err)

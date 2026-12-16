@@ -53,6 +53,8 @@ type Snapshot struct {
 	HasTotal  bool
 	ResetAt   string
 	UpdatedAt time.Time
+	// Auto-ping cannot use merged display counters or a previous reset.
+	Complete bool
 }
 
 // Fresh reports whether the reading is still worth serving: a complete
@@ -162,8 +164,9 @@ func Parse(h http.Header, names HeaderQuotaNames, prev Snapshot, now time.Time) 
 	remaining, hasRemaining := headerNum(h, names.Remaining)
 	resetAt := ""
 	hasReset := false
-	if _, present := lookupHeader(h, names.Reset); present {
-		if parsed := parseReset(h.Get(names.Reset)); parsed != "" {
+	reset, supplied := lookupHeader(h, names.Reset)
+	if supplied {
+		if parsed := parseReset(reset); parsed != "" {
 			resetAt, hasReset = parsed, true
 		}
 	}
@@ -205,11 +208,40 @@ func Parse(h http.Header, names HeaderQuotaNames, prev Snapshot, now time.Time) 
 	if hasLimit && !hasUsed && !hasRemaining && prev.HasTotal && prev.Total != limit {
 		next.Used, next.HasUsed = 0, false
 	}
+
+	next.Complete = headerReadingComplete(h, names, next, hasLimit, hasUsed, hasRemaining, hasReset, remaining)
 	if next.Used < 0 {
 		next.Used = 0
 	}
 	next.UpdatedAt = now
 	return next, true
+}
+
+func headerReadingComplete(h http.Header, names HeaderQuotaNames, snap Snapshot, hasLimit, hasUsed, hasRemaining, hasReset bool, remaining float64) bool {
+	hasPair := (hasLimit && (hasUsed || hasRemaining)) || (hasUsed && hasRemaining)
+	if !hasPair || !hasReset {
+		return false
+	}
+	if snap.Total <= 0 || math.IsInf(snap.Total, 0) || snap.Used < 0 || snap.Used > snap.Total {
+		return false
+	}
+	if hasRemaining && snap.Total-snap.Used != remaining {
+		return false
+	}
+	for _, field := range []struct {
+		name  string
+		valid bool
+	}{
+		{names.Limit, hasLimit},
+		{names.Used, hasUsed},
+		{names.Remaining, hasRemaining},
+		{names.Reset, hasReset},
+	} {
+		if _, sent := lookupHeader(h, field.name); sent && (!field.valid || len(h.Values(field.name)) > 1) {
+			return false
+		}
+	}
+	return true
 }
 
 func lookupHeader(h http.Header, name string) (string, bool) {

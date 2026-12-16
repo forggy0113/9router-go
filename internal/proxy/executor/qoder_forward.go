@@ -50,11 +50,12 @@ func ForwardQoder(w http.ResponseWriter, req *Request) error {
 	}
 
 	do := qoderHTTPDoer(req.Client)
-	creds, err := qoderResolveCredential(ctx, do, creds, region)
+	setup := proxy.NonModelCall(ctx)
+	creds, err := qoderResolveCredential(setup, do, creds, region)
 	if err != nil {
 		return err
 	}
-	built, err := qoderBuildRequest(ctx, do, req, creds, region)
+	built, err := qoderBuildRequest(setup, do, req, creds, region)
 	if err != nil {
 		return err
 	}
@@ -132,7 +133,7 @@ func ForwardQoder(w http.ResponseWriter, req *Request) error {
 		log.Warn("qoder", "queue wait", "status", qoderQueueSays(queueInfo))
 
 		waited := time.Since(queueWaitStart)
-		if waited >= time.Duration(maxQueueWait)*time.Millisecond {
+		if proxy.ReplayDisabled(ctx) || waited >= time.Duration(maxQueueWait)*time.Millisecond {
 			return qoderQueuedTimeout(built.QoderKey, queueInfo, waited)
 		}
 

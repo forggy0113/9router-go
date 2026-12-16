@@ -164,6 +164,12 @@ export interface PickerGroup {
   models: PickerModel[]
 }
 
+export interface PickerProviderScope {
+  id: string
+  name?: string
+  models: string[]
+}
+
 export interface PickerExtras {
   modelAliases?: Record<string, string>
   customModels?: Array<{ providerAlias?: string; id: string; name?: string; type?: string }>
@@ -177,12 +183,41 @@ export interface PickerExtras {
    * the group.
    */
   liveModels?: Record<string, unknown[]>
+  /** Only the supplied model IDs are valid for this provider. Never prefix or rewrite them. */
+  providerScope?: PickerProviderScope
 }
+
+function resolveScopedProviderGroups(
+  scope: PickerProviderScope,
+  deprecations?: PickerExtras['deprecations']
+): PickerGroup[] {
+  const ids = [...new Set(scope.models)].filter(id => id.trim())
+  if (!scope.id || !ids.length) return []
+
+  const provider = PROVIDER_CATALOG.find(p => p.id === scope.id || p.alias === scope.id)
+  const providerId = provider?.id ?? scope.id
+  const catalog = new Map(getModelsByProviderId(providerId).map(m => [m.id, m]))
+  const models = ids.map(id => {
+    const entry = catalog.get(id)
+    return {
+      id,
+      value: id,
+      name: entry?.name || id,
+      caps: getModelCaps(id, entry),
+      deprecated: Boolean(deprecations?.[`${providerId}/${id}`.toLowerCase()]),
+    }
+  })
+  return [{ id: scope.id, name: scope.name || provider?.name || scope.id, color: provider?.color, models }]
+}
+
 export function resolveModelPickerGroups(
   connections: ProviderConnection[] = [],
   providerNodes: ProviderNode[] = [],
   extras: PickerExtras = {}
 ): PickerGroup[] {
+  if (extras.providerScope) {
+    return resolveScopedProviderGroups(extras.providerScope, extras.deprecations)
+  }
   // Upstream parity (page.js fetchData + ModelSelectModal.js groupedModels):
   // `activeProviders` holds ALL connections (no isActive filter) — every
   // connected provider shows, plus no-auth providers. Inactive connections
@@ -413,7 +448,7 @@ export function resolveFilteredCombos(
   searchQuery: string,
   target: string
 ): Combo[] {
-  if (target === 'vision' || target === 'audio') {
+  if (target === 'vision' || target === 'audio' || target === 'autoping') {
     return []
   }
 

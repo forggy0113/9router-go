@@ -24,7 +24,8 @@ var fetchTimeout = 15 * time.Second
 // upstream dashboard handler turns it into a message with no quota rows, and
 // the chat-side cache keeps its last known reading.
 type StatusError struct {
-	Status int
+	Status     int
+	RetryAfter string
 }
 
 func (e *StatusError) Error() string {
@@ -105,7 +106,7 @@ func Fetch(ctx context.Context, client *http.Client, accessToken string) (*Usage
 		return nil, fmt.Errorf("codexquota.Fetch: read body: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &StatusError{Status: resp.StatusCode}
+		return nil, &StatusError{Status: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After")}
 	}
 	return ParseUsage(body)
 }

@@ -33,10 +33,8 @@ func redactStoredPIIFields(v any) any {
 // redactStoredPIIRow runs the opt-in PII pass over a marshaled detail row and
 // returns the rewritten bytes when it replaced something.
 //
-// It runs before the secret-shape gate on purpose: a row with no credential
-// shape can still carry a personal address, and the gate would otherwise skip
-// the decode (and with it the PII walk) for exactly the rows that need it. The
-// decode and re-marshal happen only while the pass is enabled.
+// A row without a credential shape can still carry a personal address.
+// Rows with a secret shape use redactStoredPIIFields on the decoded payload.
 func redactStoredPIIRow(row []byte) ([]byte, bool) {
 	if !guardrails.StoredPIIRedactionEnabled() {
 		return row, false

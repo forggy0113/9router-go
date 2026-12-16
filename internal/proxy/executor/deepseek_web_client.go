@@ -289,7 +289,7 @@ func (t deepSeekTurn) do(ctx context.Context, method, url, bearer string, header
 		delete(allHeaders, "origin")
 	}
 
-	resp, err := t.send(ctx, method, url, body, allHeaders)
+	resp, err := t.send(proxy.NonModelCall(ctx), method, url, body, allHeaders)
 	if err != nil {
 		return nil, fmt.Errorf("deepseek-web: %s: %w", url, err)
 	}
@@ -441,7 +441,7 @@ func (t deepSeekTurn) attestationHeaders(ctx context.Context) map[string]string 
 	if !t.stealth.enabled {
 		return nil
 	}
-	return deepSeekHif.headers(ctx, t)
+	return deepSeekHif.headers(proxy.NonModelCall(ctx), t)
 }
 
 // deepSeekPowResponse is the proof-of-work answer, base64-encoded into the

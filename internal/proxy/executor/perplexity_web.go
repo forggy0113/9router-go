@@ -15,6 +15,7 @@ import (
 	json "encoding/json/v2"
 
 	"9router/proxy/internal/log"
+	"9router/proxy/internal/proxy"
 )
 
 // Perplexity Web (perplexity.ai via a signed-in browser session).
@@ -300,11 +301,7 @@ func ForwardPerplexityWeb(w http.ResponseWriter, req *Request) error {
 		httpReq.Header.Set("Cookie", "__Secure-next-auth.session-token="+req.APIKey)
 	}
 
-	client := req.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(httpReq)
+	resp, err := proxy.DoHTTP(req.Client, httpReq)
 	if err != nil {
 		return fmt.Errorf("ForwardPerplexityWeb: %w", err)
 	}

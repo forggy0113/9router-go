@@ -146,7 +146,10 @@ func forwardClaudeWebTurn(
 	}
 	current := body
 	for round := 0; ; round++ {
-		results := executeHostedWebCalls(ctx, req, calls)
+		results, err := executeHostedWebCalls(ctx, req, calls)
+		if err != nil {
+			return err
+		}
 		next, appendErr := appendClaudeWebResults(current, calls, results)
 		if appendErr != nil {
 			return serve(raw)

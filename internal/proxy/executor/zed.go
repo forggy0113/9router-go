@@ -145,7 +145,7 @@ func ForwardZed(w http.ResponseWriter, req *Request) error {
 		// cached LLM token is dead (revoked, or expired earlier than its exp
 		// claim promised): mint once more and replay. A rejected account token
 		// from the exchange itself is not replayed.
-		if !zedNeedsTokenRefresh(err) {
+		if proxy.ReplayDisabled(req.Ctx) || !zedNeedsTokenRefresh(err) {
 			return err
 		}
 		token, err = zedLLMToken(req.Ctx, req.Client, origin, creds, true)

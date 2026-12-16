@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +16,43 @@ import (
 
 	"9router/proxy/internal/acp/agy"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy"
 )
+
+func TestAGYCredentialQueueOrder(t *testing.T) {
+	// With every slot taken, a cancelled queue wait fails deterministically.
+	for range 4 {
+		release, err := agy.DefaultManager().Acquire(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name            string
+		ctx             context.Context
+		wantCredentials bool
+	}{
+		{"ordinary chat resolves before queue", ctx, true},
+		{"ping waits for worker first", proxy.WithoutReplay(ctx), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := false
+			err := ForwardAGYACP(httptest.NewRecorder(), &Request{
+				Ctx: tc.ctx, Body: []byte(`{"model":"gemini-3.8-flash-high"}`),
+				ACPCredentials: func(context.Context, map[string]any, string) (string, string, time.Time, error) {
+					resolved = true
+					return "", "", time.Time{}, ErrACPSourceChanged
+				},
+			})
+			if err == nil || resolved != tc.wantCredentials || errors.Is(err, ErrACPSourceChanged) != tc.wantCredentials {
+				t.Fatalf("credentials resolved=%t, want %t; err=%v", resolved, tc.wantCredentials, err)
+			}
+		})
+	}
+}
 
 // buildFakeAGY writes a tiny ACP-speaking Go binary used as AGY_PATH.
 func buildFakeAGY(t *testing.T) string {

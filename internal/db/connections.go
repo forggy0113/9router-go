@@ -6,6 +6,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"9router/proxy/internal/models"
@@ -274,6 +275,10 @@ func (r *Repo) MergeReconnectOAuthData(ctx context.Context, id, provider, authTy
 	if err := json.Unmarshal([]byte(snapshot), &data); err != nil {
 		return fmt.Errorf("merge reconnect %s: decode data: %w", id, err)
 	}
+	if data == nil {
+		return fmt.Errorf("merge reconnect %s: expected an object", id)
+	}
+	ClearOAuthQuarantine(data)
 	for _, name := range []string{"email", "accessToken", "apiKey", "idToken", "expiresAt", "refreshToken"} {
 		if value, ok := fields[name]; ok && value != nil {
 			data[name] = value
@@ -283,22 +288,50 @@ func (r *Repo) MergeReconnectOAuthData(ctx context.Context, id, provider, authTy
 	if err != nil {
 		return fmt.Errorf("merge reconnect %s: marshal: %w", id, err)
 	}
+	return r.writeOAuthSnapshot(ctx, id, provider, authType, &identity, nil, snapshot, snapshotPair, string(encoded))
+}
+
+// UpdateOAuthDataIfUnchanged protects an in-flight exchange even when the grant
+// has no email. Compare hydrated fields first, then pin the exact stored bytes.
+func (r *Repo) UpdateOAuthDataIfUnchanged(ctx context.Context, before *models.ProviderConnection, data string) error {
+	snapshot, pair, err := r.rawConnectionSnapshot(ctx, before.ID)
+	if err != nil {
+		return fmt.Errorf("refresh connection %s: snapshot: %w", before.ID, err)
+	}
+	original, valid := decodeObject(before.Data)
+	current, ok := decodeObject(r.openConnectionData(before.ID, snapshot, pair))
+	if !valid || !ok || !reflect.DeepEqual(original, current) {
+		return fmt.Errorf("connection %s changed during OAuth refresh", before.ID)
+	}
+	active := before.IsActive != 0
+	return r.writeOAuthSnapshot(ctx, before.ID, before.Provider, before.AuthType, nil, &active, snapshot, pair, data)
+}
+
+func (r *Repo) writeOAuthSnapshot(ctx context.Context, id, provider, authType string, identity *string, isActive *bool, snapshot string, snapshotPair [6]string, data string) error {
+	email := ""
+	if identity != nil {
+		email = strings.ToLower(strings.TrimSpace(*identity))
+	}
+	active := false
+	if isActive != nil {
+		active = *isActive
+	}
 	// prepareSeal performs no writes: the plaintext merged payload never
 	// reaches the database before the guarded statement runs.
-	prepared, err := r.prepareSeal(id, string(encoded))
+	prepared, err := r.prepareSeal(id, data)
 	if err != nil {
 		return err
 	}
 	pair := prepared.sealedPair
 	res, err := r.db.ExecContext(ctx,
 		`UPDATE providerConnections SET data = ?, `+sealedColumnsUpdate+`, updatedAt = ?
-			WHERE id = ? AND data = ? AND lower(trim(json_extract(data, '$.email'))) = ?
-			  AND provider = ? AND authType = ?
+			WHERE id = ? AND data = ? AND (? OR lower(trim(json_extract(data, '$.email'))) = ?)
+			  AND provider = ? AND authType = ? AND (? OR isActive = ?)
 			  AND COALESCE(secretWrappedDEK, '') = ? AND COALESCE(secretCiphertext, '') = ?
 			  AND COALESCE(tokenWrappedDEK, '') = ? AND COALESCE(tokenCiphertext, '') = ?
 			  AND COALESCE(refreshWrappedDEK, '') = ? AND COALESCE(refreshCiphertext, '') = ?`,
 		prepared.data, pair[0], pair[1], pair[2], pair[3], pair[4], pair[5],
-		nowUTC(), id, snapshot, strings.ToLower(strings.TrimSpace(identity)), provider, authType,
+		nowUTC(), id, snapshot, identity == nil, email, provider, authType, isActive == nil, active,
 		snapshotPair[0], snapshotPair[1], snapshotPair[2], snapshotPair[3], snapshotPair[4], snapshotPair[5],
 	)
 	if err != nil {

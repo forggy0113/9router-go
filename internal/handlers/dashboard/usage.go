@@ -3,10 +3,12 @@ package dashboard
 import (
 	"context"
 	json "encoding/json/v2"
+	"fmt"
 	"net/http"
 	"time"
 
 	"9router/proxy/internal/fetchgate"
+	"9router/proxy/internal/handlers/chat"
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/headerquota"
 	"9router/proxy/internal/log"
@@ -63,37 +65,103 @@ func acquireQuotaSlot(w http.ResponseWriter, r *http.Request) bool {
 // dashboard quota RPCs. agy-acp connections either carry their own token or
 // reference an antigravity source connection; both read the same quota API.
 func (h *DashboardHandler) antigravityUsageToken(ctx context.Context, provider string, data map[string]any) (string, string) {
+	_, token, projectID, _ := h.antigravityUsageContext(ctx, provider, data)
+	return token, projectID
+}
+
+// antigravityUsageTokenErr resolves the Google token and project, propagating
+// operational errors in scoped (reactive auto-ping) reads so failures enter
+// cooldown instead of silently retrying every tick.
+func (h *DashboardHandler) antigravityUsageTokenErr(ctx context.Context, provider string, data map[string]any) (string, string, error) {
+	_, token, projectID, err := h.antigravityUsageContext(ctx, provider, data)
+	return token, projectID, err
+}
+
+func (h *DashboardHandler) antigravityUsageContext(ctx context.Context, provider string, data map[string]any) (context.Context, string, string, error) {
 	accessToken, _ := data["accessToken"].(string)
 	projectID, _ := data["projectId"].(string)
-	if provider != "agy-acp" || accessToken != "" || h.Repo == nil {
-		return accessToken, projectID
+	scope, scoped := ctx.Value(usageScopeKey{}).(*usageScope)
+	if provider != "agy-acp" {
+		return ctx, accessToken, projectID, nil
 	}
-
-	source := ""
-	if psd, ok := data["providerSpecificData"].(map[string]any); ok {
-		source, _ = psd["sourceConnection"].(string)
-	}
-	if source == "" {
-		source, _ = data["sourceConnection"].(string)
+	source, err := chat.ACPSourceConnection(data)
+	if err != nil {
+		return ctx, "", "", err
 	}
 	if source == "" {
-		return accessToken, projectID
+		return ctx, accessToken, projectID, nil
 	}
-	src, err := h.Repo.GetProviderConnectionByID(source)
-	if err != nil || src == nil || src.Provider != "antigravity" {
-		return accessToken, projectID
+	src, err := chat.ACPSourceAccount(h.Repo, source)
+	if err != nil {
+		return ctx, "", "", err
 	}
 	var srcData map[string]any
 	if err := json.Unmarshal([]byte(src.Data), &srcData); err != nil {
-		return accessToken, projectID
+		return ctx, "", "", fmt.Errorf("agy-acp: decode source connection %q: %w", source, err)
+	}
+	// Bind this request's strict source egress before any OAuth refresh or quota RPC.
+	srcCtx, ok := h.sourceRefreshScope(ctx, src)
+	if !ok {
+		return ctx, "", "", fmt.Errorf("agy-acp: source connection %q egress unavailable", source)
 	}
 	srcCreds := usageCredentials{raw: srcData, provider: "antigravity"}
 	if srcCreds.needsRefresh() {
-		h.runUsageRefresh(ctx, src, srcCreds)
+		if !scoped {
+			out := h.runUsageRefresh(srcCtx, src, srcCreds)
+			if out.err != nil {
+				log.Warn("usage", "source credential refresh failed", "provider", src.Provider, "conn", src.ID, "error", out.err)
+			}
+			current, readErr := chat.ACPSourceAccount(h.Repo, source)
+			if readErr != nil {
+				return srcCtx, "", "", readErr
+			}
+			if !out.refreshed && current.Data != src.Data {
+				return srcCtx, "", "", fmt.Errorf("agy-acp: source connection %q changed during refresh", source)
+			}
+			srcCtx, ok = h.sourceRefreshScope(srcCtx, current)
+			if !ok {
+				return srcCtx, "", "", fmt.Errorf("agy-acp: source connection %q egress unavailable", source)
+			}
+			if out.refreshed {
+				var fresh map[string]any
+				if err := json.Unmarshal([]byte(current.Data), &fresh); err != nil {
+					return srcCtx, "", "", fmt.Errorf("agy-acp: decode source connection %q: %w", source, err)
+				}
+				srcData = fresh
+			}
+		} else {
+			if err := h.refreshScopedUsageCredentials(srcCtx, src, srcData, scope.client); err != nil {
+				return srcCtx, "", "", err
+			}
+		}
 	}
 	accessToken, _ = srcData["accessToken"].(string)
 	projectID, _ = srcData["projectId"].(string)
-	return accessToken, projectID
+	if scoped && accessToken == "" {
+		return srcCtx, "", "", fmt.Errorf("agy-acp: source connection %q has no access token", source)
+	}
+	return srcCtx, accessToken, projectID, nil
+}
+
+// manualUsageSnapshot keeps the requested owner pinned across the gate and source refresh.
+func (h *DashboardHandler) manualUsageSnapshot(conn *models.ProviderConnection, source string) (*models.ProviderConnection, map[string]any, error) {
+	latest, err := h.Repo.GetProviderConnectionByID(conn.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if latest == nil || latest.IsActive != 1 || latest.Provider != conn.Provider || latest.AuthType != conn.AuthType {
+		return latest, nil, errReactiveAuthExpired
+	}
+	stored, err := latestStoredCredentials(latest)
+	if err != nil {
+		return nil, nil, err
+	}
+	if conn.Provider == "agy-acp" {
+		if current, err := chat.ACPSourceConnection(stored.raw); err != nil || current != source || stored.raw == nil {
+			return nil, nil, errReactiveAuthExpired
+		}
+	}
+	return latest, stored.raw, nil
 }
 
 // HandleGetConnectionUsage handles GET /api/usage/{connectionId}
@@ -137,13 +205,22 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 	if conn.Data != "" {
 		_ = json.Unmarshal([]byte(conn.Data), &data)
 	}
+	writeUsage := func(response map[string]any) {
+		h.pingWindows.remember(conn.Provider, connID, response)
+		handlerutil.WriteJSON(w, http.StatusOK, response)
+	}
 	// A quota captured from an upstream response's headers (issue #2137) is
 	// preferred over a live usage call: the numbers arrived on traffic the
 	// gateway already served, so serving them costs one cache read instead
 	// of an upstream request and a 250ms gate slot. Only a fresh, complete
 	// reading qualifies; anything else falls through to the fetcher below.
-	if snap, ok := headerquota.SnapshotFor(connID); ok && snap.Fresh(time.Now().UTC()) {
-		handlerutil.WriteJSON(w, http.StatusOK, headerQuotaResponse(conn.Provider, snap))
+	if snap, ok := headerquota.SnapshotFor(connID); ok && conn.Provider != "agy-acp" && snap.Fresh(time.Now().UTC()) {
+		if !snap.Complete {
+			h.pingWindows.remember(conn.Provider, connID, nil)
+			handlerutil.WriteJSON(w, http.StatusOK, headerQuotaResponse(conn.Provider, snap))
+			return
+		}
+		writeUsage(headerQuotaResponse(conn.Provider, snap))
 		return
 	}
 
@@ -153,15 +230,61 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 		return
 	}
 
+	usageCtx := r.Context()
+	var source string
+	if conn.Provider == "agy-acp" {
+		source, err = chat.ACPSourceConnection(data)
+		if err == nil && source != "" && h.ChatH != nil {
+			usageCtx, err = h.ChatH.BindPingTarget(usageCtx, conn.Provider, connID)
+			if err == nil {
+				err = chat.CheckACPSource(usageCtx, connID, source)
+			}
+		}
+	}
+	// Even unexpired credentials and their proxy may have changed while queued.
+	if chat.UsesOAuthSnapshotCAS(conn.Provider) {
+		provider := conn.Provider
+		if err == nil {
+			conn, data, err = h.manualUsageSnapshot(conn, source)
+		}
+		if err != nil {
+			h.pingWindows.remember(provider, connID, nil)
+			if provider != "agy-acp" && refuseTurnedOffConnection(w, conn) {
+				return
+			}
+			handlerutil.WriteJSON(w, http.StatusOK, map[string]any{"plan": provider, "quotas": map[string]any{}})
+			return
+		}
+		if source == "" && h.ChatH != nil {
+			var ok bool
+			if usageCtx, ok = h.sourceRefreshScope(usageCtx, conn); !ok {
+				data = nil
+			}
+		}
+	}
 	creds := usageCredentials{raw: data, provider: conn.Provider}
 	// A pre-read refresh only makes sense when the token is inside its expiry
 	// window. When it is not, the single retry below is the one attempt: a
 	// second call would repeat a request whose outcome is already known.
 	preRead := usageRefreshOutcome{}
 	if creds.needsRefresh() {
-		preRead = h.runUsageRefresh(r.Context(), conn, creds)
+		preRead = h.runUsageRefresh(usageCtx, conn, creds)
 		if preRead.err != nil {
 			log.Warn("usage", "credential refresh failed", "provider", conn.Provider, "conn", connID, "error", preRead.err)
+		}
+	}
+
+	// Never use a rejected write's in-memory grant. Fallback requires an unchanged owner.
+	if chat.UsesOAuthSnapshotCAS(conn.Provider) && preRead.attempted {
+		var latest *models.ProviderConnection
+		latest, data, err = h.usageAfterRefresh(conn, preRead.refreshed)
+		if err != nil {
+			log.Warn("usage", "credential snapshot unavailable", "conn", connID, "error", err)
+		} else if h.ChatH != nil {
+			var ok bool
+			if usageCtx, ok = h.sourceRefreshScope(usageCtx, latest); !ok {
+				data = nil
+			}
 		}
 	}
 
@@ -173,7 +296,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 	// connections (connections.go); this is the fetch-side half.
 	applyMiniMaxLeaseForUsage(r.Context(), conn.Provider, conn.AuthType, data)
 
-	res, ok := fetchProviderUsage(r.Context(), conn.Provider, data)
+	res, ok := fetchProviderUsage(usageCtx, conn.Provider, data)
 	// Upstream force-refreshes and retries exactly once here
 	// (src/app/api/usage/[connectionId]/route.js): a stored access token can age
 	// out while the refresh token is still good. That retry is only worth a call
@@ -181,16 +304,32 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 	// rejected exchange just spent the call twice and logged the same failure
 	// twice, which is what the double warning per account came from.
 	if ok && !preRead.attempted && isAuthExpiredUsageMessage(res) {
-		retry := h.runUsageRefresh(r.Context(), conn, creds)
+		retry := h.runUsageRefresh(usageCtx, conn, creds)
 		if retry.err != nil {
 			log.Warn("usage", "forced credential refresh failed", "provider", conn.Provider, "conn", connID, "error", retry.err)
 		} else if retry.refreshed {
-			if retried, retryOK := fetchProviderUsage(r.Context(), conn.Provider, data); retryOK {
-				h.recoverClaudeUsageLocks(r.Context(), conn, retried)
-				h.releaseRateLimitLocksOnUsage(r.Context(), connID, retried, readStartedAt)
-				h.releaseBillingHoldoutOnUsage(r.Context(), connID, retried, readStartedAt)
-				handlerutil.WriteJSON(w, http.StatusOK, retried.toResponse())
-				return
+			retryData := data
+			if chat.UsesOAuthSnapshotCAS(conn.Provider) {
+				var latest *models.ProviderConnection
+				latest, retryData, err = h.usageAfterRefresh(conn, retry.refreshed)
+				if err != nil {
+					log.Warn("usage", "credential snapshot unavailable after retry", "conn", connID, "error", err)
+					retryData = nil
+				} else if h.ChatH != nil {
+					var scopeOK bool
+					if usageCtx, scopeOK = h.sourceRefreshScope(usageCtx, latest); !scopeOK {
+						retryData = nil
+					}
+				}
+			}
+			if retryData != nil {
+				if retried, retryOK := fetchProviderUsage(usageCtx, conn.Provider, retryData); retryOK {
+					h.recoverClaudeUsageLocks(r.Context(), conn, retried)
+					h.releaseRateLimitLocksOnUsage(r.Context(), connID, retried, readStartedAt)
+					h.releaseBillingHoldoutOnUsage(r.Context(), connID, retried, readStartedAt)
+					writeUsage(retried.toResponse())
+					return
+				}
 			}
 		}
 	}
@@ -199,7 +338,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 		h.recoverClaudeUsageLocks(r.Context(), conn, res)
 		h.releaseRateLimitLocksOnUsage(r.Context(), connID, res, readStartedAt)
 		h.releaseBillingHoldoutOnUsage(r.Context(), connID, res, readStartedAt)
-		handlerutil.WriteJSON(w, http.StatusOK, res.toResponse())
+		writeUsage(res.toResponse())
 		return
 	}
 
@@ -208,8 +347,11 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 	// agy-acp reads the same Google quota RPCs; it used to fall through to
 	// the lock-only fallback and never show per-model rows.
 	if (conn.Provider == "antigravity" || conn.Provider == "agy-acp") && data != nil {
-		accessToken, projectID := h.antigravityUsageToken(r.Context(), conn.Provider, data)
-		if accessToken != "" {
+		usageCtx, accessToken, projectID, err := h.antigravityUsageContext(usageCtx, conn.Provider, data)
+		if err == nil && source != "" {
+			_, _, err = h.manualUsageSnapshot(conn, source)
+		}
+		if err == nil && accessToken != "" {
 			// The slot above is already held; taking a second one made every
 			// Antigravity account queue for two consecutive 250ms gaps even
 			// though it issues one burst of upstream reads.
@@ -217,13 +359,13 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 			// The gate is paced on the request context, not this deadline, so a
 			// long queue cannot expire a fetch that has not started yet; the
 			// 30s budget covers the upstream call itself.
-			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(usageCtx, 30*time.Second)
 			defer cancel()
 
 			res := fetchAntigravityDashboardUsage(ctx, accessToken, projectID)
 			h.releaseRateLimitLocksOnUsage(r.Context(), connID, res, readStartedAt)
 			h.releaseBillingHoldoutOnUsage(r.Context(), connID, res, readStartedAt)
-			handlerutil.WriteJSON(w, http.StatusOK, res.toResponse())
+			writeUsage(res.toResponse())
 			return
 		}
 	}
@@ -252,6 +394,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 		}
 	}
 
+	h.pingWindows.remember(conn.Provider, connID, nil)
 	handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 		"plan":   conn.Provider,
 		"quotas": respQuotas,

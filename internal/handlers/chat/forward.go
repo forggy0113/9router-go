@@ -96,7 +96,7 @@ func (h *ChatHandler) forwardRequest(
 		}
 	}
 	resp, err := internalproxy.ForwardOpenAI(ctx, httpClient, cfg, apiKey, body, isStream)
-	if err != nil {
+	if err != nil && !internalproxy.ReplayDisabled(ctx) {
 		var upstreamErr *upstreamError
 		if errors.As(err, &upstreamErr) {
 			if rewritten, ok := executor.DowngradeRejectedToolChoice(body, upstreamErr.StatusCode, upstreamErr.Body); ok {

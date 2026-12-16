@@ -149,7 +149,7 @@ func ForwardKiro(ctx context.Context, client *http.Client, cfg *providers.Provid
 
 	var lastErr error
 	for idx, endpoint := range endpoints {
-		last := idx == len(endpoints)-1
+		last := ReplayDisabled(ctx) || idx == len(endpoints)-1
 		invocationID := fmt.Sprintf("%d-%d", time.Now().UnixMilli(), time.Now().UnixNano())
 		headers := map[string]string{
 			"Amz-Sdk-Request":                 "attempt=1; max=3",

@@ -91,7 +91,7 @@ func zedMintLLMToken(ctx context.Context, client *http.Client, origin string, cr
 	if creds.SystemID != "" {
 		headers[providers.ZedSystemIDHeader] = creds.SystemID
 	}
-	resp, err := proxy.DoRequest(ctx, client, http.MethodPost, origin+providers.ZedLLMTokensPath, headers, payload)
+	resp, err := proxy.DoRequest(proxy.NonModelCall(ctx), client, http.MethodPost, origin+providers.ZedLLMTokensPath, headers, payload)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("zed: llm token request: %w", err)
 	}

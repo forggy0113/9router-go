@@ -32,6 +32,8 @@ func SettingsKey(provider string) string { return provider + "AutoPing" }
 type Config struct {
 	Connections map[string]bool
 	Schedules   map[string]*Schedule
+	Rules       map[string][]Rule
+	Current     Rule // set only for the rule being evaluated
 }
 
 // ErrBadShape reports a payload whose fields are not the ones this key holds.
@@ -46,13 +48,13 @@ var ErrBadShape = errors.New("connections and schedules must be objects")
 // connections half, never as schedules, because a flat entry carries no
 // schedule fields to read.
 func ParseConfig(value any) Config {
-	out := Config{Connections: map[string]bool{}, Schedules: map[string]*Schedule{}}
+	out := Config{Connections: map[string]bool{}, Schedules: map[string]*Schedule{}, Rules: map[string][]Rule{}}
 	obj, ok := value.(map[string]any)
 	if !ok {
 		return out
 	}
 	conns, hasConnections := obj["connections"].(map[string]any)
-	if !hasConnections && !hasKey(obj, "connections") && !hasKey(obj, "schedules") {
+	if !hasConnections && !hasKey(obj, "connections") && !hasKey(obj, "rules") && !hasKey(obj, "schedules") {
 		// Flat form: every entry is a connection switch.
 		conns = obj
 	}
@@ -70,6 +72,14 @@ func ParseConfig(value any) Config {
 			if parsed := Normalize(scheduleInput(entry)); parsed != nil {
 				out.Schedules[id] = parsed
 			}
+		}
+	}
+	if rows, ok := obj["rules"].(map[string]any); ok {
+		for id, raw := range rows {
+			// Never fall through to a legacy target for a malformed replacement.
+			delete(out.Connections, id)
+			delete(out.Schedules, id)
+			_ = out.replaceRules(id, raw)
 		}
 	}
 	return out
@@ -114,13 +124,24 @@ func MergeConfig(stored, payload any) (map[string]any, error) {
 	// bare {connectionId: boolean} map with no wrapper. A client that mixes
 	// the two — a flat switch spread next to a nested schedules map — is read
 	// as both, because a top-level boolean is a connection switch either way.
-	flat := !hasKey(obj, "connections") && !hasKey(obj, "schedules")
+	flat := !hasKey(obj, "connections") && !hasKey(obj, "rules") && !hasKey(obj, "schedules")
 
 	if flat {
-		if err := applyConnections(&merged, obj); err != nil {
+		if err := applyConnections(&merged, obj, nil); err != nil {
 			return nil, err
 		}
 		return merged.toMap(), nil
+	}
+
+	// Compare legacy mirrors with the submitted rules, not the previous revision.
+	rows, ok := obj["rules"].(map[string]any)
+	if !ok && hasKey(obj, "rules") {
+		return nil, fmt.Errorf("rules must be an object")
+	}
+	for id, list := range rows {
+		if err := merged.replaceRules(id, list); err != nil {
+			return nil, err
+		}
 	}
 
 	if raw, present := obj["connections"]; present {
@@ -128,7 +149,7 @@ func MergeConfig(stored, payload any) (map[string]any, error) {
 		if !ok {
 			return nil, fmt.Errorf("connections must be an object of {connectionId: boolean}")
 		}
-		if err := applyConnections(&merged, conns); err != nil {
+		if err := applyConnections(&merged, conns, rows); err != nil {
 			return nil, err
 		}
 	}
@@ -138,7 +159,7 @@ func MergeConfig(stored, payload any) (map[string]any, error) {
 	// two named halves. Reading them keeps such a write from silently
 	// dropping the toggle the operator made.
 	if stray := straySwitches(obj); len(stray) > 0 {
-		if err := applyConnections(&merged, stray); err != nil {
+		if err := applyConnections(&merged, stray, rows); err != nil {
 			return nil, err
 		}
 	}
@@ -152,6 +173,12 @@ func MergeConfig(stored, payload any) (map[string]any, error) {
 			entry, ok := value.(map[string]any)
 			if !ok {
 				return nil, fmt.Errorf("schedules[%q] must be an object", id)
+			}
+			if hasKey(rows, id) && matchesScheduleMirror(merged.Rules[id], entry) {
+				continue
+			}
+			if len(merged.Rules[id]) > 0 || hasKey(rows, id) {
+				return nil, fmt.Errorf("update rules[%q] instead of legacy schedules", id)
 			}
 			if id == "" {
 				continue
@@ -173,13 +200,31 @@ func MergeConfig(stored, payload any) (map[string]any, error) {
 	return merged.toMap(), nil
 }
 
+func matchesScheduleMirror(rules []Rule, entry map[string]any) bool {
+	if len(rules) == 0 || rules[0].Schedule == nil {
+		return false
+	}
+	// Do not normalize edited values back into a match by clamping or defaulting.
+	s := rules[0].Schedule
+	hours, _ := toFloat(entry["windowHours"])
+	slots, _ := toFloat(entry["slotsPerDay"])
+	return entry["enabled"] == true && entry["anchor"] == s.Anchor && entry["timezone"] == s.Timezone &&
+		hours == s.WindowHours && slots == float64(s.SlotsPerDay)
+}
+
 // applyConnections writes one connections half into the merged value.
 //
 // A wrong value type is refused rather than dropped: a client that sent
 // "true" as a string meant to switch an account on, and reading it as "off"
 // would silently undo the operator's action.
-func applyConnections(merged *Config, conns map[string]any) error {
+func applyConnections(merged *Config, conns, rows map[string]any) error {
 	for id, value := range conns {
+		if hasKey(rows, id) && value == false {
+			continue
+		}
+		if len(merged.Rules[id]) > 0 || hasKey(rows, id) {
+			return fmt.Errorf("update rules[%q] instead of legacy switches", id)
+		}
 		on, ok := value.(bool)
 		if !ok {
 			return fmt.Errorf("connections[%q] must be a boolean", id)
@@ -196,7 +241,7 @@ func applyConnections(merged *Config, conns map[string]any) error {
 func straySwitches(obj map[string]any) map[string]any {
 	out := map[string]any{}
 	for id, value := range obj {
-		if id == "connections" || id == "schedules" {
+		if id == "connections" || id == "schedules" || id == "rules" {
 			continue
 		}
 		if _, isBool := value.(bool); isBool {
@@ -213,7 +258,7 @@ func (c Config) toMap() map[string]any {
 		connections[id] = on
 	}
 	schedules := make(map[string]any, len(c.Schedules))
-	for id, s := range c.Schedules {
+	saveSchedule := func(id string, s *Schedule) {
 		schedules[id] = map[string]any{
 			"enabled":     true,
 			"anchor":      s.Anchor,
@@ -222,5 +267,22 @@ func (c Config) toMap() map[string]any {
 			"slotsPerDay": s.SlotsPerDay,
 		}
 	}
-	return map[string]any{"connections": connections, "schedules": schedules}
+	for id, s := range c.Schedules {
+		saveSchedule(id, s)
+	}
+	out := map[string]any{"connections": connections, "schedules": schedules}
+	if len(c.Rules) > 0 {
+		rules := map[string]any{}
+		for id, rows := range c.Rules {
+			rules[id] = rows
+			// Preserve the single-schedule view for legacy readers. ParseConfig
+			// suppresses this mirror whenever the account has rules.
+			connections[id] = false
+			if rows[0].Schedule != nil {
+				saveSchedule(id, rows[0].Schedule)
+			}
+		}
+		out["rules"] = rules
+	}
+	return out
 }

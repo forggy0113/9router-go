@@ -14,6 +14,7 @@ import (
 // field on wireUsage rather than a change to the parser.
 
 type wireWindow struct {
+	ResetAfter  *int64   `json:"reset_after_seconds"`
 	UsedPercent *float64 `json:"used_percent"`
 	PercentUsed *float64 `json:"percent_used"`
 	ResetAt     any      `json:"reset_at"`
@@ -22,6 +23,7 @@ type wireWindow struct {
 }
 
 type wireRateLimit struct {
+	Allowed         *bool          `json:"allowed"`
 	LimitReached    *bool          `json:"limit_reached"`
 	RateLimit       *wireRateLimit `json:"rate_limit"`
 	PrimaryWindow   *wireWindow    `json:"primary_window"`
@@ -39,6 +41,26 @@ func (r *wireRateLimit) body() *wireRateLimit {
 		return r.RateLimit
 	}
 	return r
+}
+
+// Both envelope levels can veto a window. Never manufacture limit_reached
+// from allowed: callers distinguish an omitted verdict from explicit false.
+func (r *wireRateLimit) verdict() (blocked bool, reached *bool) {
+	if r == nil {
+		return false, nil
+	}
+	for _, level := range []*wireRateLimit{r, r.RateLimit} {
+		if level == nil {
+			continue
+		}
+		if level.Allowed != nil && !*level.Allowed {
+			blocked = true
+		}
+		if v := level.LimitReached; v != nil && (reached == nil || *v) {
+			reached = v
+		}
+	}
+	return blocked || reached != nil && *reached, reached
 }
 
 // primary resolves the 5h window. Upstream checks the unwrapped body first

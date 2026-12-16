@@ -17,6 +17,9 @@ import (
 	"9router/proxy/internal/translator"
 )
 
+// ErrACPSourceChanged is a local rejection, not an upstream failure.
+var ErrACPSourceChanged = errors.New("agy-acp source changed")
+
 // ForwardAGYACP serves OpenAI Chat Completions through the official agy CLI
 // over ACP. It is intentionally a separate provider from antigravity: no
 // cross-provider aliasing, no shared HTTP transport.
@@ -36,19 +39,27 @@ func ForwardAGYACP(w http.ResponseWriter, req *Request) error {
 	}
 	prompt := agy.BuildPrompt(&chat)
 
-	// Resolve credentials. Reference mode reads/refreshes the source
-	// antigravity connection; copy/manual mode uses the connection's own token.
+	// Ordinary OAuth refresh must not occupy a worker. Pings must instead
+	// recheck their pinned source after the queue, just before starting ACP.
+	ping := proxy.ReplayDisabled(ctx)
 	var creds agy.Credentials
-	if req.ACPCredentials != nil {
-		access, refresh, expiry, err := req.ACPCredentials(ctx, req.ConnData, req.ConnectionID)
+	var err error
+	if !ping {
+		creds, err = agyTurnCredentials(ctx, req)
 		if err != nil {
-			return acpError(err)
+			return err
 		}
-		creds = agy.Credentials{AccessToken: access, RefreshToken: refresh, ExpiresAt: expiry}
-	} else if req.APIKey != "" {
-		// Fallback for callers that only have a single token: agy can adopt it
-		// as an access token, but a refresh token is required for file storage.
-		creds = agy.Credentials{AccessToken: req.APIKey, RefreshToken: req.APIKey}
+	}
+	release, err := agy.DefaultManager().Acquire(ctx)
+	if err != nil {
+		return &proxy.UpstreamError{StatusCode: http.StatusServiceUnavailable, Body: jsonError("agy-acp: " + err.Error())}
+	}
+	defer release()
+	if ping {
+		creds, err = agyTurnCredentials(ctx, req)
+		if err != nil {
+			return err
+		}
 	}
 
 	accountRoot := acpAccountRoot(req)
@@ -57,6 +68,7 @@ func ForwardAGYACP(w http.ResponseWriter, req *Request) error {
 		permMode = v
 	}
 	opts := agy.TurnOptions{
+		BeforePrompt:   proxy.ClaimModelDispatch,
 		AccountRoot:    accountRoot,
 		Credentials:    creds,
 		PermissionMode: permMode,
@@ -71,12 +83,6 @@ func ForwardAGYACP(w http.ResponseWriter, req *Request) error {
 	if v, ok := req.ConnData["agyPath"].(string); ok && v != "" {
 		opts.Binary = v
 	}
-
-	release, err := agy.DefaultManager().Acquire(ctx)
-	if err != nil {
-		return &proxy.UpstreamError{StatusCode: http.StatusServiceUnavailable, Body: jsonError("agy-acp: " + err.Error())}
-	}
-	defer release()
 
 	responseID := fmt.Sprintf("chatcmpl-agyacp-%d", time.Now().UnixMilli())
 	created := time.Now().Unix()
@@ -289,6 +295,23 @@ func ForwardAGYACP(w http.ResponseWriter, req *Request) error {
 	// a Chat body it cannot parse. onEvent already mirrored the answer text
 	// into req.ResponseBuf, so pass a nil buffer here to avoid double-counting.
 	return jsonResponse(req.Ctx, w, bytes.NewReader(b), req.TranslateResp, nil)
+}
+
+func agyTurnCredentials(ctx context.Context, req *Request) (agy.Credentials, error) {
+	if req.ACPCredentials == nil {
+		// Single-token callers need a refresh token for file storage too.
+		return agy.Credentials{AccessToken: req.APIKey, RefreshToken: req.APIKey}, nil
+	}
+	// Reference mode reads/refreshes the source antigravity connection;
+	// copy/manual mode uses the connection's own token.
+	access, refresh, expiry, err := req.ACPCredentials(ctx, req.ConnData, req.ConnectionID)
+	if errors.Is(err, ErrACPSourceChanged) {
+		return agy.Credentials{}, err
+	}
+	if err != nil {
+		return agy.Credentials{}, acpError(err)
+	}
+	return agy.Credentials{AccessToken: access, RefreshToken: refresh, ExpiresAt: expiry}, nil
 }
 
 func acpAccountRoot(req *Request) string {

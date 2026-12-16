@@ -237,6 +237,21 @@ func TestRedactStoredSecretsCompactsOversizedImage(t *testing.T) {
 	}
 }
 
+func TestImageCompactionLeavesCallerPayloadIntact(t *testing.T) {
+	piiEnvs(t, false)
+	image := "data:image/png;base64," + strings.Repeat("A", constants.MaxMessageContentLen+1)
+	block := map[string]any{"url": image}
+	blocks := []any{block, image, "keep"}
+	payload := map[string]any{"content": blocks}
+	out := mustJSONForPII(t, redactStoredSecrets(payload))
+	if strings.Contains(out, image) || strings.Count(out, "_omniroute_image_ref") != 2 || !strings.Contains(out, "keep") {
+		t.Error("stored payload must compact both images and retain the ordinary text")
+	}
+	if block["url"] != image || blocks[1] != image || strings.Contains(mustJSONForPII(t, payload), "_omniroute_image_ref") {
+		t.Error("image compaction changed the caller's map or slice")
+	}
+}
+
 func TestRedactStoredSecretsKeepsSmallImageInline(t *testing.T) {
 	// A small inline image is under the text limit and must survive verbatim:
 	// compaction is for oversized values only.

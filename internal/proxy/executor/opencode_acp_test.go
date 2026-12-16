@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"9router/proxy/internal/acp/opencode"
 	"9router/proxy/internal/providers"
@@ -33,6 +34,19 @@ func main(){
  for { line,err:=r.ReadString('\n'); if err!=nil{return}
   var m map[string]any; if json.Unmarshal([]byte(line),&m)!=nil{continue}
   method,_:=m["method"].(string); id:=m["id"]
+  if log:=os.Getenv("TEST_ACP_PING_LOG"); log!="" {
+   f,err:=os.OpenFile(log,os.O_APPEND|os.O_CREATE|os.O_WRONLY,0600); if err!=nil{return}
+   fmt.Fprintln(f,method); f.Close()
+   if method=="session/set_model" { method="session/set_config_option" }
+   if method=="session/set_config_option" && os.Getenv("TEST_ACP_PING_MODE")=="fail" {
+    fmt.Fprintf(w,"{\"jsonrpc\":\"2.0\",\"id\":%v,\"error\":{\"code\":-32000,\"message\":\"setup failed\"}}\n",id)
+    w.Flush(); continue
+   }
+   if method=="session/prompt" && os.Getenv("TEST_ACP_PING_MODE")=="defer" {
+    fmt.Fprintf(w,"{\"jsonrpc\":\"2.0\",\"id\":%v,\"result\":{\"stopReason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"Checking model and configuration in the background...\"}]}}\n",id)
+    w.Flush(); continue
+   }
+  }
   switch method {
   case "initialize":
    fmt.Fprintf(w,"{\"jsonrpc\":\"2.0\",\"id\":%v,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}\n",id)
@@ -76,6 +90,67 @@ func main(){
 		t.Fatalf("build fake opencode: %v: %s", err, out)
 	}
 	return bin
+}
+
+func TestPingACPDispatch(t *testing.T) {
+	fake := buildFakeOpenCode(t)
+	t.Setenv("AGY_ACP_POOL", "0")
+	for _, tc := range []struct {
+		name, model string
+		forward     func(http.ResponseWriter, *Request) error
+	}{
+		{"agy", "gemini-3.8-flash-high", ForwardAGYACP},
+		{"opencode", "big-pickle", ForwardOpenCodeACP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "calls")
+			t.Setenv("TEST_ACP_PING_LOG", log)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			req := &Request{
+				Ctx: proxy.WithoutReplay(ctx), Provider: tc.name + "-acp",
+				Body:     []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}]}`, tc.model)),
+				ConnData: map[string]any{"agyPath": fake, "accountRoot": t.TempDir(), "opencodePath": fake, "opencodeHome": t.TempDir()},
+			}
+			call := func() error { return tc.forward(httptest.NewRecorder(), req) }
+			t.Setenv("TEST_ACP_PING_MODE", "fail")
+			if err := call(); err == nil || proxy.ModelDispatched(req.Ctx) {
+				t.Fatalf("setup: err=%v, dispatched=%v", err, proxy.ModelDispatched(req.Ctx))
+			}
+			t.Setenv("TEST_ACP_PING_MODE", "")
+			if err := call(); err != nil || !proxy.ModelDispatched(req.Ctx) {
+				t.Fatalf("first prompt: err=%v, dispatched=%v", err, proxy.ModelDispatched(req.Ctx))
+			}
+			if err := call(); err == nil {
+				t.Fatal("second prompt succeeded")
+			}
+			calls, err := os.ReadFile(log)
+			if err != nil || strings.Count(string(calls), "session/set_") != 3 || strings.Count(string(calls), "session/prompt") != 1 {
+				t.Fatalf("want three model selections but one prompt: %s, err=%v", calls, err)
+			}
+		})
+	}
+	t.Run("agy status nudge", func(t *testing.T) {
+		t.Setenv("TEST_ACP_PING_MODE", "defer")
+		for _, want := range []int{1, 3} {
+			log := filepath.Join(t.TempDir(), "calls")
+			t.Setenv("TEST_ACP_PING_LOG", log)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			req := &Request{Ctx: ctx, Provider: "agy-acp", ConnData: map[string]any{"agyPath": fake, "accountRoot": t.TempDir()},
+				Body: []byte(`{"model":"gemini-3.8-flash-high","messages":[{"role":"user","content":"ping"}]}`)}
+			if want == 1 {
+				req.Ctx = proxy.WithoutReplay(ctx)
+			}
+			if err := ForwardAGYACP(httptest.NewRecorder(), req); err == nil {
+				t.Fatal("status-only prompt succeeded")
+			}
+			calls, err := os.ReadFile(log)
+			if err != nil || strings.Count(string(calls), "session/prompt") != want {
+				t.Errorf("want %d prompts: %s, err=%v", want, calls, err)
+			}
+		}
+	})
 }
 
 func TestForwardOpenCodeACPNonStream(t *testing.T) {

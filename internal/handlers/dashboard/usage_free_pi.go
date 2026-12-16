@@ -73,7 +73,7 @@ func fetchFreePiUsage(ctx context.Context, apiKey, baseURL string) usageResult {
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := usageHTTPClient.Do(req)
+	resp, err := doUsageRequest(req, usageHTTPClient)
 	if err != nil {
 		return usageResult{message: fmt.Sprintf("free-pi: %v", err)}
 	}

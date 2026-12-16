@@ -23,6 +23,7 @@ const (
 
 // DashboardHandler handles dashboard REST API endpoints.
 type DashboardHandler struct {
+	pingWindows       pingWindowIndex
 	Repo              *db.Repo
 	PrimaryProbeURL   string
 	SecondaryProbeURL string
@@ -340,6 +341,7 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		// {connectionId} route for the same reason as api-keys above.
 		r.Get("/usage/autoclaw-credits", h.HandleGetAutoClawCredits)
 		r.Get("/usage/{connectionId}", h.HandleGetConnectionUsage)
+		r.Get("/usage/{connectionId}/auto-ping", h.HandleGetAutoPing)
 		// Codex reset credits. These sit one segment deeper than the
 		// per-connection usage route, so chi matches them without the static
 		// before-parameter ordering that /usage/providers needs.

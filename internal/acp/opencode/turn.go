@@ -32,6 +32,8 @@ type ToolCall struct {
 
 // TurnOptions configures one ACP session.
 type TurnOptions struct {
+	// BeforePrompt may veto session/prompt after setup succeeds.
+	BeforePrompt func(context.Context) error
 	// Binary is the opencode executable path (empty => discover from PATH /
 	// OPENCODE_PATH).
 	Binary string
@@ -156,7 +158,7 @@ func runTurn(ctx context.Context, opts TurnOptions, bin, bare string, prompt []a
 	if err := selectModel(ctx, client, sid, wire); err != nil {
 		return err
 	}
-	return streamPrompt(ctx, client, sid, prompt, bridge, onEvent)
+	return opts.streamPrompt(ctx, client, sid, prompt, bridge, onEvent)
 }
 
 // newSession opens an ACP session. The OpenCode CLI takes the session's
@@ -260,13 +262,18 @@ func selectModel(ctx context.Context, client *acp.Client, sessionID, model strin
 
 // streamPrompt runs one prompt on an ACP session and pumps the notifications
 // to onEvent until the turn ends.
-func streamPrompt(ctx context.Context, client *acp.Client, sid string, prompt []acp.PromptBlock, bridge *acp.MCPBridge, onEvent func(TurnEvent)) error {
+func (opts *TurnOptions) streamPrompt(ctx context.Context, client *acp.Client, sid string, prompt []acp.PromptBlock, bridge *acp.MCPBridge, onEvent func(TurnEvent)) error {
 	promptParams := map[string]any{
 		"sessionId": sid,
 		"prompt":    prompt,
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if opts.BeforePrompt != nil {
+		if err := opts.BeforePrompt(ctx); err != nil {
+			return err
+		}
 	}
 	turnCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()

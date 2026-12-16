@@ -37,7 +37,7 @@ func fetchZedUsage(ctx context.Context, accessToken string, psd map[string]any) 
 		req.Header.Set(providers.ZedSystemIDHeader, systemID)
 	}
 	client := &http.Client{Timeout: usageHTTPTimeout}
-	resp, err := client.Do(req)
+	resp, err := doUsageRequest(req, client)
 	if err != nil {
 		return usageResult{message: "Zed error: " + err.Error()}
 	}

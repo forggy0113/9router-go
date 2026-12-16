@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy"
 	"9router/proxy/internal/updater"
 	"bytes"
 	"context"
@@ -74,7 +75,7 @@ func RefreshCline(ctx context.Context, p *Params) (*TokenResult, error) {
 	}
 
 	resp, err := client.Do(req)
-	if err != nil || (resp != nil && resp.StatusCode == http.StatusForbidden) {
+	if !proxy.ForbidsDirectReplay(client) && (err != nil || (resp != nil && resp.StatusCode == http.StatusForbidden)) {
 		errStr := ""
 		if err != nil {
 			errStr = strings.ToLower(err.Error())

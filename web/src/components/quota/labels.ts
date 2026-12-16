@@ -24,11 +24,24 @@ export function isAmbiguousPlan(raw: unknown): boolean {
   return (raw as { planAmbiguous?: unknown } | undefined)?.planAmbiguous === true
 }
 
-// Auto-ping was oauth-only because claude and codex are. Command Code
-// authenticates with a bearer key, so its row is eligible without oauth.
+// The tracker only receives quota-eligible accounts from /api/providers/client,
+// including providers configured with connection-specific quota headers.
 export function supportsAutoPing(conn: ProviderConnectionLike): boolean {
-  if (conn.provider === 'commandcode-goat') return true
-  return (conn.provider === 'claude' || conn.provider === 'codex') && conn.authType === 'oauth'
+  if (conn.provider === 'claude' || conn.provider === 'codex') return conn.authType === 'oauth'
+  return !!conn.provider && conn.provider !== 'gemini-web'
+}
+
+export function defaultReactiveWindow(provider?: string): string {
+  switch (provider) {
+    case 'claude':
+      return 'session (5h)'
+    case 'codex':
+      return 'session'
+    case 'commandcode-goat':
+      return 'Session (5h)'
+    default:
+      return ''
+  }
 }
 
 export function kiroMethodLabel(conn: ProviderConnectionLike): string {

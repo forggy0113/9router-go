@@ -247,7 +247,7 @@ func commandcodeGoatDial(ctx context.Context, req *Request, url string, body []b
 	if httpReq.Header.Get("Accept") == "" {
 		httpReq.Header.Set("Accept", "application/json")
 	}
-	resp, err := req.Client.Do(httpReq)
+	resp, err := proxy.DoHTTP(req.Client, httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("upstream request failed: %w", err)
 	}

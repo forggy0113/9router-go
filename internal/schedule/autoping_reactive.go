@@ -40,8 +40,15 @@ type ReactiveObservationPruner interface {
 	PruneReactiveObservations(keep map[string]struct{})
 }
 
+// ReactiveTickScoper is an optional seam allowing a ReactiveDeps implementation
+// to attach per-tick state (such as a shared per-account quota fetch cache) to ctx.
+type ReactiveTickScoper interface {
+	ScopeReactiveTick(ctx context.Context) context.Context
+}
+
 // ReactiveState is the per-connection marker kept bounded in memory.
 type ReactiveState struct {
+	TargetID    string `json:"-"`
 	LastPingAt  string `json:"lastPingAt,omitempty"`
 	LastResetAt string `json:"lastResetAt,omitempty"`
 	// FailedAt is the earliest instant the connection may be retried after a
@@ -58,58 +65,64 @@ func newManualClock(t time.Time) *manualClock { return &manualClock{t: t} }
 func (c *manualClock) Now() time.Time         { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
 func (c *manualClock) Set(t time.Time)        { c.mu.Lock(); defer c.mu.Unlock(); c.t = t }
 
-// reactiveProviders are the providers carrying a reactive auto-ping contract.
-var reactiveProviders = []string{"claude", "codex"}
+// A changed window starts with no observation; editing a model keeps the deadline.
+func (c Config) ReactiveID(id string) string {
+	if c.Current.ID == "" {
+		return id
+	}
+	return c.Current.key(id) + "\x00" + c.Current.WindowKey
+}
 
 // reactiveTick runs one reactive pass over every opted-in connection.
-func (s *Scheduler) reactiveTick(ctx context.Context) []error {
+func (s *Scheduler) reactiveTick(ctx context.Context, providers []string) []error {
 	if s.Reactive == nil || s.Ping == nil {
 		return nil
 	}
+	if scoper, ok := s.Reactive.(ReactiveTickScoper); ok {
+		ctx = scoper.ScopeReactiveTick(ctx)
+	}
 	keep := map[string]struct{}{}
 	var errs []error
-	for _, provider := range reactiveProviders {
+	for _, provider := range providers {
 		cfg := Config{}
 		if s.Source != nil {
 			cfg = s.Source(provider)
 		}
-		for connID, on := range cfg.Connections {
-			if !on {
-				continue
+		cfg.each(true, func(connID string, rule Rule) {
+			cfg.Current = rule
+			account := provider + ":" + connID
+			id := cfg.ReactiveID(connID)
+			keep[provider+":"+id] = struct{}{}
+
+			if s.inCooldown(account, s.now()) {
+				return
 			}
-			keep[provider+":"+connID] = struct{}{}
-			last := s.reactiveState(provider, connID)
-			state, pinged, err := s.Reactive.ReactiveTick(ctx, provider, connID, cfg, last, s.Ping)
+			last := s.reactiveState(provider, id)
+			state, pinged, err := s.Reactive.ReactiveTick(ctx, provider, connID, cfg, last, s.guardedPing(rule))
 			if err != nil {
 				errs = append(errs, err)
+				if localRejection(err) {
+					return
+				}
 			}
 			if pinged || state != last {
-				s.setReactiveState(provider, connID, state)
+				s.setReactiveState(provider, id, state)
 			}
-		}
+			if until := parseReactiveTime(state.FailedAt); until.After(s.now()) {
+				s.setCooldown(account, until)
+			}
+		})
 	}
 	if p, ok := s.Reactive.(ReactiveObservationPruner); ok {
 		p.PruneReactiveObservations(keep)
 	}
-	s.pruneReactiveState()
+	s.pruneReactiveState(keep)
 	return errs
 }
 
 // pruneReactiveState drops markers for connections that are no longer opted in,
 // so a removed or disabled connection cannot grow the map for the process life.
-func (s *Scheduler) pruneReactiveState() {
-	keep := map[string]struct{}{}
-	for _, provider := range reactiveProviders {
-		cfg := Config{}
-		if s.Source != nil {
-			cfg = s.Source(provider)
-		}
-		for connID, on := range cfg.Connections {
-			if on {
-				keep[provider+":"+connID] = struct{}{}
-			}
-		}
-	}
+func (s *Scheduler) pruneReactiveState(keep map[string]struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k := range s.reactive {
@@ -180,8 +193,7 @@ func ReactiveCooldownEnd(failedAt time.Time, requested time.Duration) time.Time 
 // resetAt is the deadline the provider reported this tick; cachedReset is the
 // deadline the previous tick stored ("" when none); now is the tick time.
 //
-// The first observation of a connection only seeds the cache: with no observed
-// deadline to compare against there is nothing to decide, so no ping fires.
+// Codex needs two observations for drift. Other windows use a deadline.
 func ShouldReactivePing(provider string, state ReactiveState, cachedReset, resetAt string, now time.Time) (bool, string) {
 	if !validReactiveTime(resetAt) {
 		return false, ""
@@ -192,6 +204,13 @@ func ShouldReactivePing(provider string, state ReactiveState, cachedReset, reset
 		return false, ""
 	}
 	cachedOK := validReactiveTime(cachedReset)
+	// Never replay stale display timestamps from generic quota fetchers.
+	if provider != "claude" && provider != "codex" {
+		if now.Sub(parseReactiveTime(resetAt)) > DefaultTickInterval {
+			return false, ""
+		}
+		cachedOK = cachedOK && now.Sub(parseReactiveTime(cachedReset)) <= DefaultTickInterval
+	}
 	lastPingedKey := NormalizeReactiveResetKey(state.LastResetAt)
 	resetKey := NormalizeReactiveResetKey(resetAt)
 
@@ -215,7 +234,7 @@ func ShouldReactivePing(provider string, state ReactiveState, cachedReset, reset
 		return sPing(resetAt, state, now, true)
 	}
 
-	// Claude: catch up a cached deadline that came due and was never pinged,
+	// Time-based windows: catch up a cached deadline that came due and was never pinged,
 	// even when this tick already reports the next window. The fresh deadline
 	// stays cached for later ticks; the caught-up one is what gets marked.
 	if cachedOK && lastPingedKey != NormalizeReactiveResetKey(cachedReset) &&

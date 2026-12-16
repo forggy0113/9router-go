@@ -17,7 +17,11 @@ import (
 // when the response omitted a parseable reset.
 type Window struct {
 	UsedPercent float64
-	ResetAt     *time.Time
+	// Keep raw evidence separate from dashboard fallback/clamping.
+	UsageKnown bool   `json:"-"`
+	ResetAfter *int64 `json:"-"`
+	Blocked    bool   `json:"-"`
+	ResetAt    *time.Time
 }
 
 // Remaining is the percentage of the window still available.
@@ -76,8 +80,22 @@ func ParseUsage(body []byte) (*Usage, error) {
 		SparkSession:  toWindow(spark.primary()),
 		SparkWeekly:   toWindow(spark.secondary()),
 	}
-	if b := main.body(); b != nil {
-		usage.LimitReached = b.LimitReached
+	for _, pair := range []struct {
+		limit              *wireRateLimit
+		primary, secondary *Window
+	}{
+		{main, usage.Session, usage.Weekly}, {review, usage.ReviewSession, usage.ReviewWeekly}, {spark, usage.SparkSession, usage.SparkWeekly},
+	} {
+		blocked, reached := pair.limit.verdict()
+		if pair.limit == main {
+			usage.LimitReached = reached
+		}
+		if pair.primary != nil {
+			pair.primary.Blocked = blocked
+		}
+		if pair.secondary != nil {
+			pair.secondary.Blocked = blocked
+		}
 	}
 	if wire.ResetCredits != nil {
 		usage.ResetCredits = int(math.Max(0, finiteNum(wire.ResetCredits.AvailableCount)))
@@ -101,6 +119,8 @@ func toWindow(w *wireWindow) *Window {
 		used = 0
 	}
 	out := &Window{UsedPercent: math.Max(0, math.Min(100, used))}
+	out.ResetAfter = w.ResetAfter
+	out.UsageKnown = (w.UsedPercent != nil || w.PercentUsed != nil) && used >= 0 && used <= 100
 	for _, v := range []any{w.ResetAt, w.ResetsAt, w.ResetAtAlt} {
 		if t := parseResetTime(v); t != nil {
 			out.ResetAt = t

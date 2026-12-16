@@ -1,0 +1,8 @@
+### Configure multiple quota auto-pings per account
+
+- Keep Off, On reset and Schedule. Add or remove rows with independent models and quota windows or anchored times, intervals, daily counts and timezone previews. Existing single settings still work. This local extension retains the Claude and Codex reset rules from upstream `decolua/9router@5ae63d228`.
+- Use account quota readings and complete response headers. Other windows use the deadline and recent rollover checks, not Codex-specific drift. Without a reliable reset, use Schedule. Gemini Web cannot guarantee proxy isolation; Codex review and Spark budgets cannot be targeted by a regular chat ping.
+- Validate each rule, reject duplicates, recheck the target before dispatch and scope failure cooldowns to the account. No fallback to another account or model.
+- Limit each trigger to one model dispatch across transports, even on concurrent attempts. Setup requests do not spend it. Loopback tests cover redirects, Claude gzip refusal (415) and Mistral Vibe reasoning rejection (400/422); normal chats retain recovery.
+- For `agy-acp`, read quotas and refresh OAuth only for the selected Antigravity source. Invalid references fail closed; changing the source discards pending reset observations. Use the source’s egress for quota reads, recheck the binding after the worker queue, and guard inline OAuth writes against concurrent edits. SQLite tests cover sealed credentials, source changes and settings reload. Scheduled slot claims, reset observations and cooldowns remain in memory.
+- Coverage: Go scheduler, usage, settings, proxy and chat tests, legacy Schedule integration, and `web/e2e/autoPingSchedule.test.ts` for adding, saving, reloading and removing rows.

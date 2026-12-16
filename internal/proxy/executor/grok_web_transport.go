@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"9router/proxy/internal/proxy"
 	fhttp "github.com/bogdanfinn/fhttp"
 	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
@@ -99,7 +100,7 @@ func (d *grokTLSDoer) do(ctx context.Context, method, target string, headers [][
 	stealthSetOrdered(request.Header, order, values)
 	request.Header[fhttp.PHeaderOrderKey] = stealthPseudoHeaderOrder
 
-	response, err := d.client.Do(request)
+	response, err := stealthDo(d.client, request)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +135,7 @@ func (d *grokPlainDoer) do(ctx context.Context, method, target string, headers [
 	for _, pair := range headers {
 		request.Header.Set(pair[0], pair[1])
 	}
-	return http.DefaultClient.Do(request)
+	return proxy.DoHTTP(http.DefaultClient, request)
 }
 
 func grokWebPlainHTTP() bool {

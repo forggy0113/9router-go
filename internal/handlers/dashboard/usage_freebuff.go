@@ -45,7 +45,7 @@ func fetchFreebuffUsage(ctx context.Context, token, baseURL string) usageResult 
 	req.Header.Set("User-Agent", "Freebuff-CLI/0.2.36")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := freebuffUsageClient.Do(req)
+	resp, err := doUsageRequest(req, freebuffUsageClient)
 	if err != nil {
 		return usageResult{message: fmt.Sprintf("freebuff: %v", err)}
 	}

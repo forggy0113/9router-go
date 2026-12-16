@@ -80,6 +80,9 @@ func (h *ChatHandler) selectConnection(ctx context.Context, provider string, con
 			return nil, nil, fmt.Errorf("failed to fetch connection %s: %w", connectionID, err)
 		}
 		if conn == nil {
+			if isProbe {
+				return nil, nil, fmt.Errorf("%w: connection %s not found", ErrPingNotSent, connectionID)
+			}
 			return nil, nil, fmt.Errorf("connection %s not found", connectionID)
 		}
 		// A pinned connection must still belong to the requested provider:
@@ -88,6 +91,9 @@ func (h *ChatHandler) selectConnection(ctx context.Context, provider string, con
 		// send A's credentials to B's upstream (upstream getProviderCredentials
 		// always scopes the lookup to the provider).
 		if conn.Provider != provider {
+			if isProbe {
+				return nil, nil, fmt.Errorf("%w: connection %s belongs to provider %s, not %s", ErrPingNotSent, connectionID, conn.Provider, provider)
+			}
 			return nil, nil, fmt.Errorf("connection %s belongs to provider %s, not %s", connectionID, conn.Provider, provider)
 		}
 		// Auxiliary activity fails closed on a leased connection. A probe, a
@@ -105,33 +111,9 @@ func (h *ChatHandler) selectConnection(ctx context.Context, provider string, con
 		// strategy. Honouring the pin unconditionally made the dashboard's
 		// enable/disable toggle a no-op for every pinned request.
 		ineligible, reason := h.pinnedConnectionIneligible(ctx, conn, excludeIDs, model, serviceKind)
-		if ineligible && isProbe && conn.IsActive == 1 && !slices.Contains(excludeIDs, conn.ID) {
-			// A reauth_required account whose park has run out returns as a
-			// normal probe candidate; while parked it stays ineligible.
-			parked := false
-			if db.ConnectionRequiresReauth(conn.Data) {
-				if until, ok := db.ConnectionOAuthLockUntil(conn.Data); ok && until.After(time.Now()) {
-					parked = true
-				}
-			}
-			if !parked &&
-				(strings.HasPrefix(reason, "account cooldown") || strings.HasPrefix(reason, "model lock") || reason == "quota cache") {
-				// Probes bypass cooldown / locks to test actual upstream reachability,
-				// but must still honor model enablement, disabled accounts, and strict assignment.
-				// A parked dead grant stays ineligible even under a probe: the
-				// upstream answer is already known (401 invalid access token).
-				ineligible = false
-			}
-		}
-		if ineligible && isProbe && reason == "disabled" {
-			// A probe is pinned to ONE account on purpose: a scheduled ping exists
-			// to start that account's quota window. Dropping the pin let the
-			// strategy answer with a different, active connection, so the ping
-			// spent a healthy account's window and left the disabled one exactly
-			// as closed as it was. Upstream never pings an inactive account at
-			// all (quotaAutoPing.js filters isActive: true), so this refuses
-			// rather than redirects.
-			return nil, nil, fmt.Errorf("connection %s is disabled; a probe is not redirected to another account", connectionID)
+		if ineligible && isProbe {
+			// A probe must never start a different account's quota window.
+			return nil, nil, fmt.Errorf("%w: connection %s is %s; a probe is not redirected to another account", ErrPingNotSent, connectionID, reason)
 		}
 		if ineligible {
 			invalidateLeaseForPinDrop(ctx, reason)
@@ -439,15 +421,42 @@ func (h *ChatHandler) selectConnection(ctx context.Context, provider string, con
 		}
 	}
 
+	connData, err := h.EffectiveConnectionData(ctx, provider, conn, excludePools...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, connData, nil
+}
+
+// EffectiveConnectionData decodes a stored connection (memoized) and applies
+// the hydration every dialer of it must honour.
+func (h *ChatHandler) EffectiveConnectionData(ctx context.Context, provider string, conn *models.ProviderConnection, excludePools ...map[string]bool) (*ConnectionData, error) {
+	if provider == "agy-acp" && handlerutil.IsProbeContext(ctx) {
+		_, source, err := decodeACPRow(conn)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrPingNotSent, err)
+		}
+		if err := CheckACPSource(ctx, conn.ID, source); err != nil {
+			return nil, err
+		}
+	}
 	var connData ConnectionData
 	if conn.Data != "" {
 		parsed, ok := parseConnectionData(conn.Data)
 		if !ok {
-			return nil, nil, fmt.Errorf("failed to parse connection data: %s", conn.Data)
+			return nil, fmt.Errorf("failed to parse connection data for %q", conn.ID)
 		}
 		connData = parsed
 	}
 	connData.AuthType = conn.AuthType
+	h.HydrateConnectionData(ctx, provider, &connData, excludePools...)
+	return &connData, nil
+}
+
+// HydrateConnectionData applies the nested-field fallbacks and the provider
+// pool every dialer of a stored connection must honour, so side lanes (usage,
+// auto-ping) leave through the same egress as chat traffic.
+func (h *ChatHandler) HydrateConnectionData(ctx context.Context, provider string, connData *ConnectionData, excludePools ...map[string]bool) {
 	// The dashboard's proxy assignment endpoint (upstream parity) stores the
 	// binding in providerSpecificData.proxyPoolId, while the top-level field is
 	// what this resolver reads. Accept both so a pool bound from either writer
@@ -476,9 +485,7 @@ func (h *ChatHandler) selectConnection(ctx context.Context, provider string, con
 	// provider itself. It used to be read only for the synthesized no-auth
 	// connection, so a stored connection carrying its own key went out
 	// directly — the assignment the dashboard shows was never dialled.
-	h.applyProviderProxyPool(ctx, &connData, provider, excludePools...)
-
-	return conn, &connData, nil
+	h.applyProviderProxyPool(ctx, connData, provider, excludePools...)
 }
 
 // connectionModelBlocked reports whether a connection is parked for this
@@ -541,6 +548,27 @@ func (h *ChatHandler) pinnedConnectionIneligible(ctx context.Context, conn *mode
 	if until, ok := bindingParkBlocked(conn, now); ok && until.After(now) {
 		return true, "account cooldown until " + until.UTC().Format(time.RFC3339)
 	}
+	if model != "" {
+		if !codexAccountServesModel(conn, model) {
+			return true, "model not enabled on account"
+		}
+
+		settings := h.settingsForRequest(ctx)
+		filtered := filterConnectionsForModel(conn.Provider, []*models.ProviderConnection{conn}, model, settings)
+		if len(filtered) == 0 {
+			return true, "strict model assignment"
+		}
+		// An auto-ping probe names its model directly; one the operator has
+		// disabled is refused like any other model restriction.
+		if handlerutil.IsProbeContext(ctx) && modelDisabled(h.disabledModelIndex(), conn.Provider, model) {
+			return true, "model disabled"
+		}
+	}
+	// Probes may test reachability through quota cooldowns, never through
+	// binding parks, disabled accounts or model restrictions.
+	if handlerutil.IsProbeContext(ctx) {
+		return false, ""
+	}
 	// The quota park is the one ignoreRateLimit lifts.
 	if until, ok := accountParkBlocked(conn, now); ok && until.After(now) {
 		return true, "account cooldown until " + until.UTC().Format(time.RFC3339)
@@ -559,15 +587,6 @@ func (h *ChatHandler) pinnedConnectionIneligible(ctx context.Context, conn *mode
 		return true, "quota cache"
 	}
 
-	if !codexAccountServesModel(conn, model) {
-		return true, "model not enabled on account"
-	}
-
-	settings := h.settingsForRequest(ctx)
-	filtered := filterConnectionsForModel(conn.Provider, []*models.ProviderConnection{conn}, model, settings)
-	if len(filtered) == 0 {
-		return true, "strict model assignment"
-	}
 	return false, ""
 }
 
