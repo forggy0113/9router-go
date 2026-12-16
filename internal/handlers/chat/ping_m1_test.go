@@ -324,7 +324,7 @@ func TestPingBlocksACPRelayAndSkipsProxyPoolWalk(t *testing.T) {
 		Model:    "m1",
 		ConnData: connData,
 	}, "c1", "c1", "", nil, firstErr)
-	if got != firstErr || connData.Provider != "" || connData.ResolvedProxyURL != "http://127.0.0.1:1" {
+	if !errors.Is(got, firstErr) || connData.Provider != "" || connData.ResolvedProxyURL != "http://127.0.0.1:1" {
 		t.Fatalf("ping walked proxy pool: err=%v resolved=%q", got, connData.ResolvedProxyURL)
 	}
 }

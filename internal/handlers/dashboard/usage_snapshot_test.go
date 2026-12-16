@@ -397,7 +397,7 @@ func TestManualACPQueuedSourceGrant(t *testing.T) {
 						token, _, err := h.RefreshOAuthForClient(t.Context(), h.Client, "src", "old")
 						if sourceInvalid {
 							<-done
-							if err == nil || tc.strict && err != leaderErr || errors.Is(err, oauth.ErrRefreshCallerInvalid) || token != "old" {
+							if err == nil || tc.strict && !errors.Is(err, leaderErr) || errors.Is(err, oauth.ErrRefreshCallerInvalid) || token != "old" {
 								t.Errorf("source failure not shared: %v", err)
 							}
 						} else if tc.reject {

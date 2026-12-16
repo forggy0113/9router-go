@@ -174,7 +174,7 @@ func doUsageRequest(req *http.Request, fallback *http.Client) (*http.Response, e
 	scope.mu.Lock()
 	defer scope.mu.Unlock()
 	// Concurrent auxiliary calls may finish in either order. Preserve the longest 429.
-	prior, _ := scope.err.(*reactiveRateLimited)
+	prior, _ := errors.AsType[*reactiveRateLimited](scope.err)
 	switch {
 	case err == nil && resp.StatusCode == http.StatusTooManyRequests:
 		delay := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())

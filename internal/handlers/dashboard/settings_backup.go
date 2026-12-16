@@ -286,12 +286,16 @@ func todaySnapshotExists(prefix string) bool {
 }
 
 // Older versions wrote directly to the final path. Ignore interrupted exports.
-func completeSnapshot(path string) bool {
+func completeSnapshot(path string) (complete bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil {
+			complete = false
+		}
+	}()
 	dec := jsontext.NewDecoder(f)
 	if dec.PeekKind() != '{' || dec.SkipValue() != nil {
 		return false
