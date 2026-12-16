@@ -141,6 +141,10 @@ var KnownProviders = map[string]ProviderConfig{
 		ImageURL:       "https://openrouter.ai/api/v1/images/generations",
 		VideoURL:       "https://openrouter.ai/api/v1/videos",
 		SystemoneURL:   "https://openrouter.ai/api/v1/systemone",
+		// Speech lives on its own endpoint: OpenRouter rejects speech models
+		// sent to Chat Completions and points callers at /audio/speech
+		// (upstream decolua/9router@689b2138).
+		TTSURL: "https://openrouter.ai/api/v1/audio/speech",
 		StaticHeaders: map[string]string{
 			"HTTP-Referer": "https://endpoint-proxy.local",
 			"X-Title":      "Endpoint Proxy",
@@ -634,11 +638,11 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
 		StaticHeaders: map[string]string{
-			// Static identity headers of command-code@1.88.5
-			// buildCommandAuthHeaders() (upstream decolua/9router b1effa03,
-			// version aligned to CLI v1.88.5 in decolua/9router@b114fa9f).
+			// Static identity headers of command-code@1.96.1
+			// buildCommandAuthHeaders() (upstream decolua/9router de47e14a,
+			// v0.6.3; versions were 1.88.5 at b114fa9f, 1.88.0 at b1effa03).
 			"User-Agent":             "cli",
-			"x-command-code-version": "1.88.5",
+			"x-command-code-version": "1.96.1",
 			"x-cli-environment":      "production",
 			"x-cli-surface":          "cli",
 			"x-taste-learning":       "false",
@@ -1280,6 +1284,12 @@ var KnownProviders = map[string]ProviderConfig{
 	// Nodecode - OpenAI-compatible zero-data-retention API (https://nodecode.ai/cyber).
 	"nodecode": {
 		BaseURL:    "https://api.nodecode.ai/v1/chat/completions",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+	},
+	// Atlara - local-first, OpenAI-compatible API (https://atlara.ai).
+	"atlara": {
+		BaseURL:    "https://api.atlara.ai/v1/chat/completions",
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
 	},

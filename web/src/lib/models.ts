@@ -24,6 +24,7 @@ export const PROVIDER_ID_TO_ALIAS: Record<string, string> = {
   "orcarouter": "orcarouter",
   "totu-ai": "totu-ai",
   "nodecode": "nodecode",
+  "atlara": "atlara",
   "tokenharbor": "tokenharbor",
   "alicode": "alicode",
   "alicode-intl": "alicode-intl",
@@ -1749,6 +1750,16 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     {
       "id": "nodecode-cyber-v1",
       "name": "Cyber v1"
+    }
+  ],
+  "atlara": [
+    {
+      "id": "DeepSeek-V4.1-Flash",
+      "name": "DeepSeek V4.1 Flash"
+    },
+    {
+      "id": "GLM-5.3",
+      "name": "GLM 5.3"
     }
   ],
   "totu-ai": [
@@ -4189,6 +4200,10 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
   ],
   "minimax-cn": [
     {
+      "id": "MiniMax-M3.1-Flash",
+      "name": "MiniMax M3.1 Flash"
+    },
+    {
       "id": "MiniMax-M3",
       "name": "MiniMax M3",
       "targetFormat": "claude"
@@ -5756,6 +5771,16 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
       "id": "nvidia/llama-nemotron-embed-vl-1b-v2:free",
       "name": "NVIDIA Nemotron Embed VL 1B V2 (Free)",
       "kind": "embedding"
+    },
+    {
+      "id": "elevenlabs/eleven-v4-turbo",
+      "name": "Eleven v4 Turbo (via OpenRouter)",
+      "kind": "tts"
+    },
+    {
+      "id": "fish-audio/drama-3",
+      "name": "Fish Audio Drama 3 (via OpenRouter)",
+      "kind": "tts"
     },
     {
       "id": "openai/gpt-4o-mini-tts",

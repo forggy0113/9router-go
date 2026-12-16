@@ -1,6 +1,10 @@
 package providers
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/samber/lo"
+)
 
 // Full-catalog sweep regression: every provider×model the gateway publishes
 // must resolve its context window from an authoritative source (the provider's
@@ -106,6 +110,90 @@ func TestCatalogLookupProviderAliases(t *testing.T) {
 	} {
 		if ProviderAliases[alias.goID] != alias.mdID {
 			t.Errorf("ProviderAliases[%q] = %q, want %q", alias.goID, ProviderAliases[alias.goID], alias.mdID)
+		}
+	}
+}
+
+// TestMiniMaxCNCarriesM31Flash pins the MiniMax (China) published catalog:
+// upstream c3c10f05 lists MiniMax-M3.1-Flash on minimax-cn, so the China lane
+// must publish the same model the global minimax lane does — the dashboard
+// picker and /v1/models read ProviderModels, not the capability tables.
+func TestMiniMaxCNCarriesM31Flash(t *testing.T) {
+	const model = "MiniMax-M3.1-Flash"
+	if !lo.Contains(ProviderModels["minimax"], model) {
+		t.Fatalf("minimax catalog lost %s; the CN lane pins parity against it", model)
+	}
+	if !lo.Contains(ProviderModels["minimax-cn"], model) {
+		t.Errorf("minimax-cn catalog does not publish %s (upstream decolua/9router@c3c10f05)", model)
+	}
+	// Both lanes resolve the same window for the shared model id.
+	for _, provider := range []string{"minimax", "minimax-cn"} {
+		InvalidateCapabilitiesCache()
+		d := GetCapabilitiesDetailForModel(provider, model)
+		if d.ContextWindow != 1000000 {
+			t.Errorf("%s contextWindow = %d, want 1000000", provider, d.ContextWindow)
+		}
+	}
+}
+
+// TestCursorCatalogCarriesGrokFamily pins the cursor account catalog upstream
+// filled in with decolua/9router@0518d09c: the lane publishes the Grok ids
+// and each resolves its real window through the shared pattern tables, not
+// the substring floor (AGENTS.md §3.E).
+func TestCursorCatalogCarriesGrokFamily(t *testing.T) {
+	for _, model := range []string{"grok-4.7", "grok-4.6", "grok-4.5", "grok-4", "grok-3", "grok-composer-2.5", "grok-composer-2"} {
+		if !lo.Contains(ProviderModels["cursor"], model) {
+			t.Errorf("cursor catalog does not publish %s (upstream decolua/9router@0518d09c)", model)
+		}
+	}
+	// Only the ids upstream publishes windows for are asserted: the grok-4.7/
+	// 4.6/4.5/4.5/4 family has pattern rows upstream. grok-3 and the composer
+	// pair have no upstream window either, so they resolve through the shared
+	// tables as they do upstream — no invented number (§3.E).
+	for _, model := range []string{"grok-4.7", "grok-4.6", "grok-4.5", "grok-4"} {
+		InvalidateCapabilitiesCache()
+		d := GetCapabilitiesDetailForModel("cursor", model)
+		if d.ContextWindow < 256000 {
+			t.Errorf("cursor/%s contextWindow = %d, want at least the grok-4 family floor 256000", model, d.ContextWindow)
+		}
+	}
+}
+
+// TestCommandcodeCatalogCarriesFableAndCarbon pins the two ids upstream added
+// to the Command Code registry (decolua/9router@60a1b365): the cmc lane
+// publishes google/gemini-4-carbon and claude-fable-5-2 with the same windows
+// the goat lane resolves for them.
+func TestCommandcodeCatalogCarriesFableAndCarbon(t *testing.T) {
+	for _, model := range []string{"google/gemini-4-carbon", "claude-fable-5-2"} {
+		if !lo.Contains(ProviderModels["cmc"], model) {
+			t.Errorf("cmc catalog does not publish %s (upstream decolua/9router@60a1b365)", model)
+		}
+		InvalidateCapabilitiesCache()
+		d := GetCapabilitiesDetailForModel("cmc", model)
+		if d.ContextWindow != 1000000 {
+			t.Errorf("cmc/%s contextWindow = %d, want 1000000", model, d.ContextWindow)
+		}
+	}
+}
+
+// TestOpenRouterTTSSpeechLane pins the OpenRouter TTS port (upstream
+// decolua/9router@689b2138): the speech models ride /audio/speech instead of
+// the chat lane, and the two models upstream added are published and
+// classified tts so they never enter the chat list.
+func TestOpenRouterTTSSpeechLane(t *testing.T) {
+	cfg, ok := KnownProviders["openrouter"]
+	if !ok {
+		t.Fatal("openrouter provider missing")
+	}
+	if cfg.TTSURL != "https://openrouter.ai/api/v1/audio/speech" {
+		t.Errorf("openrouter TTSURL = %q, want the speech endpoint (upstream decolua/9router@689b2138)", cfg.TTSURL)
+	}
+	for _, model := range []string{"elevenlabs/eleven-v4-turbo", "fish-audio/drama-3"} {
+		if !lo.Contains(ProviderModels["openrouter"], model) {
+			t.Errorf("openrouter catalog does not publish %s", model)
+		}
+		if got := ProviderModelKinds["openrouter"][model]; got != "tts" {
+			t.Errorf("%s kind = %q, want tts", model, got)
 		}
 	}
 }
