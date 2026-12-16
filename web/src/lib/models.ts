@@ -3096,6 +3096,11 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
   ],
   "gemini-web": [
     {
+      "id": "gemini-image",
+      "name": "Gemini Image (web)",
+      "kind": "image"
+    },
+    {
       "id": "gemini-3.1-pro",
       "name": "Gemini 3.1 Pro"
     },
@@ -3924,8 +3929,20 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
   ],
   "kr": [
     {
-      "id": "claude-opus-5-5",
+      "id": "claude-opus-5.5",
       "name": "Claude Opus 5.5"
+    },
+    {
+      "id": "claude-opus-5.5-thinking",
+      "name": "Claude Opus 5.5 (Thinking)"
+    },
+    {
+      "id": "claude-opus-5.5-agentic",
+      "name": "Claude Opus 5.5 (Agentic)"
+    },
+    {
+      "id": "claude-opus-5.5-thinking-agentic",
+      "name": "Claude Opus 5.5 (Thinking + Agentic)"
     },
     {
       "id": "claude-opus-5",
@@ -4601,8 +4618,36 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
       "name": "Kimi K2.6"
     },
     {
+      "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "name": "Nemotron 3.5 Lightning"
+    },
+    {
+      "id": "nvidia/nemotron-3.5-bolt-e4b",
+      "name": "Nemotron 3.5 Bolt"
+    },
+    {
+      "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+      "name": "Nemotron 3 Nano Omni"
+    },
+    {
       "id": "nvidia/nemotron-3-ultra-550b-a55b",
       "name": "Nemotron 3 Ultra"
+    },
+    {
+      "id": "poolside/laguna-xs-2.1",
+      "name": "Laguna XS 2.1"
+    },
+    {
+      "id": "meta/llama-guard-4-12b",
+      "name": "Llama Guard 4 12B"
+    },
+    {
+      "id": "nvidia/riva-translate-4b-instruct-v2",
+      "name": "Riva Translate 4B v2"
+    },
+    {
+      "id": "meta/llama-3.3-70b-instruct",
+      "name": "Llama 3.3 70B Instruct"
     },
     {
       "id": "nvidia/nemotron-3.5-embed-8b",
@@ -7183,6 +7228,30 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     }
   ],
   "xiaomi-mimo": [
+    {
+      "id": "mimo-v2.6-pro",
+      "name": "MiMo V2.6 Pro",
+      "upstreamModelId": "xiaomi/mimo-v2.6-pro",
+      "supportedFormats": [
+        "openai"
+      ]
+    },
+    {
+      "id": "mimo-v2.6-flash",
+      "name": "MiMo V2.6 Flash",
+      "upstreamModelId": "xiaomi/mimo-v2.6-flash",
+      "supportedFormats": [
+        "openai"
+      ]
+    },
+    {
+      "id": "mimo-v2.6-pro-ultraspeed",
+      "name": "MiMo V2.6 Pro UltraSpeed",
+      "upstreamModelId": "xiaomi/mimo-v2.6-pro-ultraspeed",
+      "supportedFormats": [
+        "openai"
+      ]
+    },
     {
       "id": "mimo-x-pro-preview",
       "name": "MiMo-X-Pro-Preview",

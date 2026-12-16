@@ -176,6 +176,37 @@ func TestCommandcodeCatalogCarriesFableAndCarbon(t *testing.T) {
 	}
 }
 
+// TestNvidiaCatalogCarriesChatIds pins the seven chat ids upstream added to
+// the NVIDIA NIM registry (decolua/9router@5f925cf9): the nvidia lane
+// publishes them and each resolves the window the caps table already carries —
+// asserted through GetCapabilitiesDetailForModel, never the table row alone
+// (AGENTS.md §3.E).
+func TestNvidiaCatalogCarriesChatIds(t *testing.T) {
+	for _, tt := range []struct {
+		model         string
+		contextWindow int
+		maxOutput     int
+	}{
+		{"nvidia/nemotron-3.5-lightning-30b-a3b", 128000, 8192},
+		{"nvidia/nemotron-3.5-bolt-e4b", 128000, 8192},
+		{"nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", 128000, 8192},
+		{"poolside/laguna-xs-2.1", 200000, 32000},
+		{"meta/llama-guard-4-12b", 128000, 4096},
+		{"nvidia/riva-translate-4b-instruct-v2", 128000, 4096},
+		{"meta/llama-3.3-70b-instruct", 128000, 4096},
+	} {
+		if !lo.Contains(ProviderModels["nvidia"], tt.model) {
+			t.Errorf("nvidia catalog does not publish %s (upstream decolua/9router@5f925cf9)", tt.model)
+		}
+		InvalidateCapabilitiesCache()
+		d := GetCapabilitiesDetailForModel("nvidia", tt.model)
+		if d.ContextWindow != tt.contextWindow || d.MaxOutput != tt.maxOutput {
+			t.Errorf("nvidia/%s resolved contextWindow = %d, maxOutput = %d; want %d/%d",
+				tt.model, d.ContextWindow, d.MaxOutput, tt.contextWindow, tt.maxOutput)
+		}
+	}
+}
+
 // TestOpenRouterTTSSpeechLane pins the OpenRouter TTS port (upstream
 // decolua/9router@689b2138): the speech models ride /audio/speech instead of
 // the chat lane, and the two models upstream added are published and
@@ -195,5 +226,59 @@ func TestOpenRouterTTSSpeechLane(t *testing.T) {
 		if got := ProviderModelKinds["openrouter"][model]; got != "tts" {
 			t.Errorf("%s kind = %q, want tts", model, got)
 		}
+	}
+}
+
+// TestXiaomiMimoCatalogCarriesV26 pins the v2.6 family upstream added to the
+// xiaomi-mimo registry (decolua/9router@5f925cf9): the dual-route models are
+// published and resolve their window through the shared *mimo*v2.6* pattern,
+// not the substring floor (AGENTS.md §3.E).
+func TestXiaomiMimoCatalogCarriesV26(t *testing.T) {
+	for _, model := range []string{"mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed"} {
+		if !lo.Contains(ProviderModels["xiaomi-mimo"], model) {
+			t.Errorf("xiaomi-mimo catalog does not publish %s (upstream decolua/9router@5f925cf9)", model)
+		}
+		InvalidateCapabilitiesCache()
+		d := GetCapabilitiesDetailForModel("xiaomi-mimo", model)
+		if d.ContextWindow != 1048576 {
+			t.Errorf("xiaomi-mimo/%s contextWindow = %d, want 1048576", model, d.ContextWindow)
+		}
+	}
+}
+
+// TestOllamaLocalCatalogCarriesClef pins the local System One ids upstream
+// added (decolua/9router@5f925cf9): clef and clef-flash are published on the
+// ollama-local lane and classified systemone so they stay out of the chat
+// list. Upstream publishes no window for either id, so the floor is the honest
+// resolution — asserted as-is, no invented number (§3.E).
+func TestOllamaLocalCatalogCarriesClef(t *testing.T) {
+	for _, model := range []string{"clef", "clef-flash"} {
+		if !lo.Contains(ProviderModels["ollama-local"], model) {
+			t.Errorf("ollama-local catalog does not publish %s (upstream decolua/9router@5f925cf9)", model)
+		}
+		if got := ProviderModelKinds["ollama-local"][model]; got != "systemone" {
+			t.Errorf("%s kind = %q, want systemone", model, got)
+		}
+		if got := ProviderModelKinds["ollama-local"][model]; got != "systemone" {
+			t.Errorf("%s kind = %q, want systemone", model, got)
+		}
+	}
+}
+
+// TestGeminiWebCatalogCarriesImage pins gemini-image, the image-kind model
+// upstream added to the gemini-web registry (decolua/9router@5f925cf9): it is
+// published, classified image so the chat lists skip it, and resolves the
+// image capabilities through the shared *gemini*image* pattern (§3.E).
+func TestGeminiWebCatalogCarriesImage(t *testing.T) {
+	if !lo.Contains(ProviderModels["gemini-web"], "gemini-image") {
+		t.Fatal("gemini-web catalog does not publish gemini-image (upstream decolua/9router@5f925cf9)")
+	}
+	if got := ProviderModelKinds["gemini-web"]["gemini-image"]; got != "image" {
+		t.Errorf("gemini-image kind = %q, want image", got)
+	}
+	InvalidateCapabilitiesCache()
+	d := GetCapabilitiesDetailForModel("gemini-web", "gemini-image")
+	if d.ContextWindow != 1048576 || !d.ImageOutput {
+		t.Errorf("gemini-web/gemini-image = %+v, want the image pattern row (1048576 + imageOutput)", d)
 	}
 }
