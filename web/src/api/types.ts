@@ -326,6 +326,14 @@ export interface GuardrailPolicy {
   updatedAt: string
 }
 
+export interface LoginLockout {
+  ip: string
+  fails: number
+  lockLevel: number
+  lockUntil: string
+  lastFailAt: string
+}
+
 export interface GuardrailLog {
   id: string
   tenantId: string
@@ -339,6 +347,12 @@ export interface GuardrailLog {
   reason?: string
   findings?: string
   createdAt: string
+}
+
+/** Read-only trigger statistics: one total per detector over the window. */
+export interface GuardrailStats {
+  days: number
+  totals: Record<string, number>
 }
 
 export interface VaultStatus {

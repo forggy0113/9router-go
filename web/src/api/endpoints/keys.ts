@@ -1,4 +1,15 @@
-import type { APIKey, APIKeyPolicy, ApiKeyBudget, GuardrailLog, GuardrailPolicy, Plan, PlanInput, VaultStatus } from '../types'
+import type {
+  APIKey,
+  APIKeyPolicy,
+  ApiKeyBudget,
+  GuardrailLog,
+  GuardrailPolicy,
+  GuardrailStats,
+  LoginLockout,
+  Plan,
+  PlanInput,
+  VaultStatus
+} from '../types'
 import { request } from '../runtime'
 
 const keysEndpoints = {
@@ -20,6 +31,16 @@ const keysEndpoints = {
   deleteApiKey: (id: string) =>
     request<{ success: boolean }>(`/api/keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+  /**
+   * One request for the whole selection (#2659). The answer is per-key —
+   * successes in `deleted`, refusals in `failed` — so one bad id never aborts
+   * the rest and the caller can name exactly what landed.
+   */
+  bulkDeleteApiKeys: (ids: string[]) =>
+    request<{ deleted: string[]; failed: { id: string; error: string }[] }>('/api/keys/bulk', {
+      method: 'DELETE',
+      body: JSON.stringify({ ids }),
     }),
   toggleApiKey: (id: string) =>
     request<{ success: boolean; isActive: boolean }>(`/api/keys/${encodeURIComponent(id)}/toggle`, {
@@ -133,6 +154,15 @@ const keysEndpoints = {
     ),
   getGuardrailLogs: (limit = 100) =>
     request<GuardrailLog[]>(`/api/guardrails/logs?limit=${encodeURIComponent(String(limit))}`),
+  getLoginLockouts: () => request<{ lockouts: LoginLockout[] }>('/api/security/lockouts'),
+  async unlockLoginLockout(ip: string) {
+    return request<{ unlocked: string }>('/api/security/lockouts', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'unlock', ip }),
+    })
+  },
+  getGuardrailStats: (days = 14) =>
+    request<GuardrailStats>(`/api/guardrails/stats?days=${encodeURIComponent(String(days))}`),
   getMetrics: () => request<string>('/api/metrics'),
 }
 

@@ -136,6 +136,13 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Post("/api/blocked-ips", dashH.HandleBlockIP)
 	r.Delete("/api/blocked-ips", dashH.HandleUnblockIP)
 
+	// Login lockout visibility + per-IP unlock. Registered here and in
+	// dashboard.RegisterRoutes (a tests-only table); a route added there alone
+	// 404s on a production boot. Under the always-protected gate like
+	// /api/blocked-ips (see dashboard_auth.go).
+	r.Get("/api/security/lockouts", dashH.HandleListLoginLockouts)
+	r.Post("/api/security/lockouts", dashH.HandleUnlockLoginLockout)
+
 	// Compression Analytics
 	r.Get("/api/analytics/compression", dashH.HandleGetCompressionAnalytics)
 
@@ -277,6 +284,9 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Post("/api/keys", dashH.HandleCreateApiKey)
 	// Static segment before /api/keys/{id}, which would read "import" as an id.
 	r.Post("/api/keys/import", dashH.HandleImportApiKey)
+	// Bulk delete (#2659): the static segment precedes /api/keys/{id}, which
+	// would otherwise read "bulk" as an id and delete nothing while answering ok.
+	r.Delete("/api/keys/bulk", dashH.HandleBulkDeleteApiKeys)
 	r.Delete("/api/keys/{id}", dashH.HandleDeleteApiKey)
 	r.Put("/api/keys/{id}/toggle", dashH.HandleToggleApiKey)
 	r.Post("/api/keys/{id}/rotate", dashH.HandleRotateApiKey)
@@ -298,6 +308,7 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Put("/api/guardrails/policies/{id}", dashH.HandleUpdateGuardrailPolicy)
 	r.Delete("/api/guardrails/policies/{id}", dashH.HandleDeleteGuardrailPolicy)
 	r.Get("/api/guardrails/logs", dashH.HandleListGuardrailLogs)
+	r.Get("/api/guardrails/stats", dashH.HandleGuardrailStats)
 	r.Post("/api/vault/rotate", dashH.HandleRotateVault)
 	r.Get("/api/models/custom", dashH.HandleGetCustomModels)
 	r.Get("/api/models/caps", dashH.HandleGetModelCaps)
@@ -321,6 +332,7 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Post("/api/models/auto-disable", dashH.HandleAutoDisableModels)
 	r.Get("/api/models/health", dashH.HandleGetModelHealth)
 	r.Put("/api/models/health", dashH.HandleSaveModelHealth)
+	r.Get("/api/monitoring", dashH.HandleGetMonitoring)
 	r.Get("/api/models/alias", dashH.HandleGetModelAliases)
 	r.Get("/api/models/deprecations", dashH.HandleGetModelDeprecations)
 	r.Post("/api/models/sync", dashH.HandleSyncProviderModels)

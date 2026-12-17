@@ -1361,6 +1361,129 @@ func TestCompressMessagesWithConfig_PerBlockPreservation(t *testing.T) {
 }
 
 // ============================================================
+// ts-test content filters (#2669 test-coverage, #2670 kubectl-logs,
+// #2671 hexdump): request-path integration + saver-off controls
+// ============================================================
+
+func toolResultBody(t *testing.T, command, content string) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"messages": []any{
+			map[string]any{
+				"role": "assistant",
+				"tool_calls": []any{
+					map[string]any{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "bash",
+							"arguments": fmt.Sprintf(`{"command":%q}`, command),
+						},
+					},
+				},
+			},
+			map[string]any{
+				"role":         "tool",
+				"tool_call_id": "call_1",
+				"name":         "bash",
+				"content":      content,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal body: %v", err)
+	}
+	return body
+}
+
+func toolResultText(t *testing.T, out []byte) string {
+	t.Helper()
+	var res map[string]any
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatal("invalid JSON output:", err)
+	}
+	msgs := res["messages"].([]any)
+	return msgs[1].(map[string]any)["content"].(string)
+}
+
+func TestCompressMessages_TestCoverageFilter(t *testing.T) {
+	in := pytestCovFixture(34, 3)
+	out, ok := CompressMessagesWithConfig(toolResultBody(t, "pytest --cov=src", in), DefaultRTKConfig())
+	if !ok {
+		t.Fatal("expected true for a long coverage report")
+	}
+	val := toolResultText(t, out)
+	if !strings.Contains(val, "... (34 files ≥ 90% elided)") || !strings.Contains(val, "TOTAL") {
+		t.Fatalf("the coverage table was not collapsed on the request path:\n%s", val)
+	}
+
+	cfg := DefaultRTKConfig()
+	cfg.Filters = map[string]bool{"test-coverage": false}
+	body := toolResultBody(t, "pytest --cov=src", in)
+	got, changed := CompressMessagesWithConfig(body, cfg)
+	if changed {
+		t.Fatal("saver-off control reported a compression change")
+	}
+	if string(got) != string(body) {
+		t.Fatal("saver-off control re-encoded the request body")
+	}
+}
+
+func TestCompressMessages_KubectlLogsFilter(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 120; i++ {
+		if i == 60 {
+			b.WriteString("2026-12-17T09:12:44.001Z ERROR db query failed: context deadline exceeded\n")
+			continue
+		}
+		fmt.Fprintf(&b, "2026-12-17T09:12:%02d.%03dZ INFO http GET /api/v1/items 200 %dms\n", i%60, i, 1+i%3)
+	}
+	in := strings.TrimSuffix(b.String(), "\n")
+	out, ok := CompressMessagesWithConfig(toolResultBody(t, "kubectl logs api-pod --tail=5000", in), DefaultRTKConfig())
+	if !ok {
+		t.Fatal("expected true for a long kubectl logs stream")
+	}
+	val := toolResultText(t, out)
+	if !strings.Contains(val, "ERROR db query failed") || strings.Contains(val, "GET /api/v1/items") {
+		t.Fatalf("the kubectl logs stream was not filtered on the request path:\n%s", val)
+	}
+
+	cfg := DefaultRTKConfig()
+	cfg.Filters = map[string]bool{"kubectl-logs": false}
+	body := toolResultBody(t, "kubectl logs api-pod --tail=5000", in)
+	got, changed := CompressMessagesWithConfig(body, cfg)
+	if changed {
+		t.Fatal("saver-off control reported a compression change")
+	}
+	if string(got) != string(body) {
+		t.Fatal("saver-off control re-encoded the request body")
+	}
+}
+
+func TestCompressMessages_HexdumpFilter(t *testing.T) {
+	in := xxdDump(4, 12, 4)
+	out, ok := CompressMessagesWithConfig(toolResultBody(t, "xxd payload.bin", in), DefaultRTKConfig())
+	if !ok {
+		t.Fatal("expected true for a dump with a zero-fill run")
+	}
+	val := toolResultText(t, out)
+	if !strings.Contains(val, "... (rows 0x40-0xf0 identical to previous)") {
+		t.Fatalf("the zero-fill run was not collapsed on the request path:\n%s", val)
+	}
+
+	cfg := DefaultRTKConfig()
+	cfg.Filters = map[string]bool{"hexdump": false}
+	body := toolResultBody(t, "xxd payload.bin", in)
+	got, changed := CompressMessagesWithConfig(body, cfg)
+	if changed {
+		t.Fatal("saver-off control reported a compression change")
+	}
+	if string(got) != string(body) {
+		t.Fatal("saver-off control re-encoded the request body")
+	}
+}
+
+// ============================================================
 // Benchmarks
 // ============================================================
 
@@ -1382,5 +1505,211 @@ func BenchmarkInjectSystemPrompt(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_, _ = InjectSystemPrompt(data, prompt)
+	}
+}
+
+// ============================================================
+// Build filter integration cases (issues #2666 #2667 #2668)
+// ============================================================
+// rtkToolBody aliases buildLaneIntegrationBody for the command-scoped filter
+// tests (issues #2672-#2675): the body shape is identical.
+func rtkToolBody(t *testing.T, command string, content string) []byte {
+	return buildLaneIntegrationBody(t, command, content)
+}
+
+func buildLaneIntegrationBody(t *testing.T, command, content string) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"messages": []any{
+			map[string]any{
+				"role": "assistant",
+				"tool_calls": []any{
+					map[string]any{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "bash",
+							"arguments": fmt.Sprintf(`{"command":%q}`, command),
+						},
+					},
+				},
+			},
+			map[string]any{
+				"role":         "tool",
+				"tool_call_id": "call_1",
+				"name":         "bash",
+				"content":      content,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal body: %v", err)
+	}
+	return body
+}
+
+func TestCompressMessages_BuildGoDownloadRunCollapsed(t *testing.T) {
+	body := buildLaneIntegrationBody(t, "go mod download", goDownloadFlood(60))
+	out, ok := CompressMessagesWithConfig(body, DefaultRTKConfig())
+	if !ok {
+		t.Fatal("expected the build-go lane to compress the body")
+	}
+	var res map[string]any
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatal("invalid JSON output:", err)
+	}
+	val := res["messages"].([]any)[1].(map[string]any)["content"].(string)
+	assertContains(t, val, "... (60 modules downloaded; last: go: downloading github.com/pkg/pkg59 v1.59.0)")
+}
+
+// Saver-off control: with the build-go filter disabled the body must come
+// back byte-identical.
+func TestCompressMessages_BuildGoDisabledKeepsBody(t *testing.T) {
+	body := buildLaneIntegrationBody(t, "go mod download", goDownloadFlood(60))
+	cfg := DefaultRTKConfig()
+	cfg.Filters = map[string]bool{"build-go": false}
+	out, _ := CompressMessagesWithConfig(body, cfg)
+	if string(out) != string(body) {
+		t.Fatalf("the disabled build-go filter still rewrote the body.\ninput len: %d\noutput len: %d", len(body), len(out))
+	}
+}
+
+func TestCompressMessages_BuildCppWarningSignaturesFolded(t *testing.T) {
+	body := buildLaneIntegrationBody(t, "gcc -O2 -c src/net/conn.c", cppWarningFlood(20))
+	out, ok := CompressMessagesWithConfig(body, DefaultRTKConfig())
+	if !ok {
+		t.Fatal("expected the build-cpp lane to compress the body")
+	}
+	var res map[string]any
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatal("invalid JSON output:", err)
+	}
+	val := res["messages"].([]any)[1].(map[string]any)["content"].(string)
+	assertContains(t, val, "... (warning ×19: "+cppSignCompare+")")
+}
+
+// Saver-off control: with the build-cpp filter disabled the body must come
+// back byte-identical.
+func TestCompressMessages_BuildCppDisabledKeepsBody(t *testing.T) {
+	body := buildLaneIntegrationBody(t, "gcc -O2 -c src/net/conn.c", cppWarningFlood(20))
+	cfg := DefaultRTKConfig()
+	cfg.Filters = map[string]bool{"build-cpp": false}
+	out, _ := CompressMessagesWithConfig(body, cfg)
+	if string(out) != string(body) {
+		t.Fatalf("the disabled build-cpp filter still rewrote the body.\ninput len: %d\noutput len: %d", len(body), len(out))
+	}
+}
+
+func TestCompressMessages_BuildNinjaProgressCollapsed(t *testing.T) {
+	body := buildLaneIntegrationBody(t, "ninja -C build", ninjaProgressRun(1, 30, 4821))
+	out, ok := CompressMessagesWithConfig(body, DefaultRTKConfig())
+	if !ok {
+		t.Fatal("expected the build-ninja lane to compress the body")
+	}
+	var res map[string]any
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatal("invalid JSON output:", err)
+	}
+	val := res["messages"].([]any)[1].(map[string]any)["content"].(string)
+	assertContains(t, val, "... (progress: 1 → 30 of 4821 steps)")
+}
+
+// Saver-off control: with the build-ninja filter disabled the body must come
+// back byte-identical.
+func TestCompressMessages_BuildNinjaDisabledKeepsBody(t *testing.T) {
+	body := buildLaneIntegrationBody(t, "ninja -C build", ninjaProgressRun(1, 30, 4821))
+	cfg := DefaultRTKConfig()
+	cfg.Filters = map[string]bool{"build-ninja": false}
+	out, _ := CompressMessagesWithConfig(body, cfg)
+	if string(out) != string(body) {
+		t.Fatalf("the disabled build-ninja filter still rewrote the body.\ninput len: %d\noutput len: %d", len(body), len(out))
+	}
+}
+
+// rtkDisabledConfig is the package-level equivalent of rtkEnabled=false at the
+// handler layer, where applyTokenSavers never calls CompressMessagesWithConfig
+// at all: dedup off, every category off, every filter — catalog and helper —
+// off.
+func rtkDisabledConfig() RTKConfig {
+	cfg := DefaultRTKConfig()
+	cfg.Deduplicate = false
+	cfg.Categories = map[string]bool{"git": false, "build": false, "test": false, "package": false, "docker": false, "system": false}
+	cfg.Filters = map[string]bool{}
+	for _, f := range LoadFilters() {
+		cfg.Filters[f.ID] = false
+	}
+	cfg.Filters["base64-blob"] = false
+	cfg.Filters["git-diff-lockfile"] = false
+	return cfg
+}
+
+func TestCompressMessages_Base64BlobToolResult(t *testing.T) {
+	blob := bigBase64Blob(40000)
+	content := `{"ok":true,"thumbnail":"data:image/png;base64,` + blob + `"}`
+	got := rtkToolResult(t, "curl -s https://example.com/thumb", content)
+	if !strings.Contains(got, "data:image/png;base64,… (40000 base64 chars elided)") {
+		t.Fatalf("the base64 payload was not collapsed:\n%s", truncateForMessage(got))
+	}
+	if strings.Contains(got, blob[:64]) {
+		t.Fatal("the base64 payload survived the pipeline")
+	}
+	body := rtkToolBody(t, "curl -s https://example.com/thumb", content)
+	out, changed := CompressMessagesWithConfig(body, rtkDisabledConfig())
+	if changed || string(out) != string(body) {
+		t.Fatal("the saver-off control rewrote the body")
+	}
+}
+
+func TestCompressMessages_GitDiffLockfileToolResult(t *testing.T) {
+	got := rtkToolResult(t, "git diff", lockfileDiffFixture())
+	if !strings.Contains(got, "lockfile: +100 −100 lines elided") {
+		t.Fatalf("the lockfile hunk was not collapsed:\n%s", truncateForMessage(got))
+	}
+	if strings.Contains(got, "\"version\": \"1.2.") {
+		t.Fatal("lockfile body lines survived the pipeline")
+	}
+	if !strings.Contains(got, "+import { newClient } from \"./client\"") {
+		t.Fatal("the source hunk line was lost")
+	}
+	body := rtkToolBody(t, "git diff", lockfileDiffFixture())
+	out, changed := CompressMessagesWithConfig(body, rtkDisabledConfig())
+	if changed || string(out) != string(body) {
+		t.Fatal("the saver-off control rewrote the body")
+	}
+}
+
+func TestCompressMessages_DevserverRequestsToolResult(t *testing.T) {
+	got := rtkToolResult(t, "npm run dev", nextDevFixture())
+	if !strings.Contains(got, "... (400 more requests; last: GET / 200 9ms)") {
+		t.Fatalf("the flood was not collapsed:\n%s", truncateForMessage(got))
+	}
+	if !strings.Contains(got, "GET /api/broken 500 22ms") {
+		t.Fatal("the 5xx line was lost")
+	}
+	if !strings.Contains(got, "    at handler (app/api/items/route.ts:12:5)") {
+		t.Fatal("the error stack was lost")
+	}
+	body := rtkToolBody(t, "npm run dev", nextDevFixture())
+	out, changed := CompressMessagesWithConfig(body, rtkDisabledConfig())
+	if changed || string(out) != string(body) {
+		t.Fatal("the saver-off control rewrote the body")
+	}
+}
+
+func TestCompressMessages_NpmLsToolResult(t *testing.T) {
+	got := rtkToolResult(t, "npm ls --all", npmLsFixture())
+	if !strings.Contains(got, "... (100 deeper levels elided under dep0-0@2.0.0)") {
+		t.Fatalf("the deep subtrees were not elided:\n%s", truncateForMessage(got))
+	}
+	if strings.Contains(got, "deep0-0-0@3.0.0") {
+		t.Fatal("deep healthy lines survived the pipeline")
+	}
+	if !strings.Contains(got, "npm ERR! code ELSPROBLEMS") {
+		t.Fatal("the ELSPROBLEMS exit was lost")
+	}
+	body := rtkToolBody(t, "npm ls --all", npmLsFixture())
+	out, changed := CompressMessagesWithConfig(body, rtkDisabledConfig())
+	if changed || string(out) != string(body) {
+		t.Fatal("the saver-off control rewrote the body")
 	}
 }

@@ -2,6 +2,8 @@ package dashboard
 
 import (
 	"net/http"
+	"sync"
+	"time"
 
 	"9router/proxy/internal/auth"
 	"9router/proxy/internal/db"
@@ -67,6 +69,16 @@ type DashboardHandler struct {
 	// instead of a parallel one. Nil when the handler was built outside a
 	// boot — the playground endpoint then answers 503 rather than panicking.
 	ChatH *chat.ChatHandler
+
+	// monitoringMu guards the short-TTL snapshot behind GET /api/monitoring.
+	// Per-handler, not global: a test builds its own handler and inherits a
+	// cold cache.
+	monitoringMu   sync.Mutex
+	monitoringSnap *monitoringPayload
+	monitoringAt   time.Time
+	// monitoringNow is the cache clock; a test overrides it to prove the TTL
+	// without sleeping. Nil means wall time.
+	monitoringNow func() time.Time
 }
 
 func NewDashboardHandler(repo *db.Repo, ts ...*shared.TokenSaverConfig) *DashboardHandler {
@@ -131,6 +143,9 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 	r.Route("/api", func(r chi.Router) {
 		// Connections
 		r.Get("/connections", h.HandleGetConnections)
+		// Credential expiration registry (issue #2679): per-connection expiry
+		// rows plus the aggregate counts a header badge shows.
+		r.Get("/connections/expiration", h.HandleGetConnectionExpirations)
 		r.Post("/connections", h.HandleCreateConnection)
 		r.Put("/connections/{id}", h.HandleUpdateConnection)
 		r.Put("/providers/{id}", h.HandleUpdateConnection)
@@ -213,6 +228,10 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		// before the parameterised /keys/{id} routes below, which would
 		// otherwise read "import" as an id.
 		r.Post("/keys/import", h.HandleImportApiKey)
+		// Bulk delete (#2659). Registered with the other static segment before
+		// the parameterised /keys/{id} below, which would otherwise read
+		// "bulk" as an id and delete nothing while answering ok.
+		r.Delete("/keys/bulk", h.HandleBulkDeleteApiKeys)
 		r.Delete("/keys/{id}", h.HandleDeleteApiKey)
 		r.Put("/keys/{id}/toggle", h.HandleToggleApiKey)
 		r.Post("/keys/{id}/rotate", h.HandleRotateApiKey)
@@ -240,6 +259,7 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		r.Put("/guardrails/policies/{id}", h.HandleUpdateGuardrailPolicy)
 		r.Delete("/guardrails/policies/{id}", h.HandleDeleteGuardrailPolicy)
 		r.Get("/guardrails/logs", h.HandleListGuardrailLogs)
+		r.Get("/guardrails/stats", h.HandleGuardrailStats)
 
 		// Jailbreak: agent prompt presets library; per-model preset binding.
 		r.Get("/jailbreak", h.HandleGetJailbreak)
@@ -277,6 +297,10 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		r.Post("/blocked-ips", h.HandleBlockIP)
 		r.Delete("/blocked-ips", h.HandleUnblockIP)
 
+		// Security: live login lockouts and the per-IP unlock.
+		r.Get("/security/lockouts", h.HandleListLoginLockouts)
+		r.Post("/security/lockouts", h.HandleUnlockLoginLockout)
+
 		// Models
 		r.Get("/models/custom", h.HandleGetCustomModels)
 		r.Get("/models/caps", h.HandleGetModelCaps)
@@ -289,6 +313,10 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		r.Post("/models/auto-disable", h.HandleAutoDisableModels)
 		r.Get("/models/health", h.HandleGetModelHealth)
 		r.Put("/models/health", h.HandleSaveModelHealth)
+
+		// Monitoring: the operator system-status summary (names + numbers
+		// only, 5s snapshot).
+		r.Get("/monitoring", h.HandleGetMonitoring)
 
 		// Settings
 		r.Get("/settings", h.HandleGetSettings)
